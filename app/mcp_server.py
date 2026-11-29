@@ -1165,6 +1165,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         garmin_load_focus_from_db,
         illness_risk_from_db,
         intensity_distribution_from_db,
+        load_divergence_from_db,
         readiness_from_db,
         sleep_regularity_from_db,
         training_monotony_strain,
@@ -1288,6 +1289,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         intensity_distribution = intensity_distribution_from_db(conn, d)
         garmin_load_focus = garmin_load_focus_from_db(conn, d)
         hrv_method_usual = usual_hrv_method(conn, d)
+        load_divergence = load_divergence_from_db(conn, d)
 
     # ── today ────────────────────────────────────────────────────────────────
     today: dict = {}
@@ -1343,6 +1345,19 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
                 "slight_overreaching" if ratio < 1.5 else
                 "overreaching"
             )
+    # Today's Garmin load is often missing in the morning (or there's no daily_metrics row
+    # yet); readiness then scores Garmin's latest load, or our estimate. Surface that here
+    # too, labelled, so form_pct / load_status aren't blank while readiness shows an ACWR.
+    rl = readiness.get("load") if isinstance(readiness, dict) else None
+    if rl and today.get("training_load_ratio") is None and rl.get("ratio") is not None:
+        r_ = rl["ratio"]
+        today["load_source"] = rl["source"]
+        today["load_as_of"] = rl.get("as_of")
+        today["form_pct"] = rl["form_pct"]
+        today["load_status"] = (
+            "detraining" if r_ < 0.8 else "maintenance" if r_ < 1.0 else
+            "productive" if r_ < 1.3 else "slight_overreaching" if r_ < 1.5 else "overreaching"
+        )
     today["readiness"] = readiness
     today["sleep_regularity"] = sleep_regularity
     today["illness_risk"] = illness_risk
@@ -1419,6 +1434,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         today.get("hr_zones_source"),
         hrv_method_today=hrv_method_today if today.get("hrv") is not None else None,
         hrv_method_usual=hrv_method_usual,
+        load_divergence=load_divergence,
     )
 
     # ── aerobic efficiency trend ──────────────────────────────────────────────
@@ -1636,6 +1652,11 @@ planning, and recommendations. The server never fetches weather or sends message
      analysis disagree (empty list = they agree). A `"conflict"` means at least one
      source is wrong: say so in the recommendation and don't act on the disputed
      signal alone — see step 3 rule 0
+   - `readiness.load_source`: where the ACWR component's load came from — `garmin` (today's),
+     `garmin_prev` (Garmin's latest within 3 days; today's not synced yet — still real), or `self`
+     (our own estimate, shown as "Garmin load unavailable — using estimate" and down-weighted).
+     Don't call the athlete fresh/detraining on a `self` ACWR alone; a `load_ratio_vs_garmin`
+     conflict means the estimate is off — go with Garmin's load
    - `recovery_hours`, `sleep_breathing_rate`, `skin_temp_deviation`, `hydration_ml`,
      `lactate_threshold_hr`/`_pace`, `ftp_watts`, `sleep_need_min` (Garmin's need for the
      night just slept; `sleep_need_next_min` is for tonight) — see the metric table below
@@ -1698,9 +1719,11 @@ planning, and recommendations. The server never fetches weather or sends message
    2. Never schedule two quality days back to back; a long run near marathon pace
       counts as one.
    Then consider in order:
-   a. form_pct: positive → fine to go hard; below about −30% → favour recovery
+   a. form_pct: positive → fine to go hard; below about −30% → favour recovery. If `today.load_source`
+      is `self`, this is our own estimate — don't use it to justify going hard or adding load
    b. HRV trend: declining → back off intensity; improving → good to build
-   c. load_status: overreaching → rest or easy; detraining → safe to add load
+   c. load_status: overreaching → rest or easy; detraining → safe to add load (not when
+      `today.load_source` is `self`: an estimated "detraining" is not evidence)
    d. next_event weeks_away: taper starts ~2–3 weeks out; peak week ~4–6 weeks out
    e. aerobic_efficiency trend: improving = adaptation working. Declining is ambiguous:
       it can mean accumulated fatigue, heat, or too LITTLE intensity (detraining from
