@@ -922,7 +922,8 @@ def compute_readiness(
         })
 
     if not components:
-        return {"score": None, "label": "No data", "color": "#888", "components": []}
+        return {"score": None, "label": "No data", "color": "#888", "components": [],
+                "load_source": None, "load": None}
 
     total_weight = sum(c["weight"] for c in components)
     weighted_score = sum(c["score"] * c["weight"] for c in components) / total_weight
@@ -942,7 +943,8 @@ def compute_readiness(
     load = None
     if atl is not None and ctl is not None and ctl > 0:
         load = {"source": load_source, "as_of": load_as_of, "acute": round(atl, 1),
-                "chronic": round(ctl, 1), "ratio": round(atl / ctl, 2)}
+                "chronic": round(ctl, 1), "ratio": round(atl / ctl, 4),
+                "form_pct": round((ctl - atl) / ctl * 100, 1)}
     return {"score": score, "label": label, "color": color, "components": components,
             "load_source": load_source, "load": load}
 

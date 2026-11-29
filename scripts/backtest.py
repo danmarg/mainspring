@@ -31,6 +31,7 @@ from app.readiness import (
     _hrv_method,
     consistency_checks,
     garmin_load_focus_from_db,
+    load_divergence_from_db,
     intensity_distribution_from_db,
     readiness_from_db,
     usual_hrv_method,
@@ -61,6 +62,7 @@ def day_row(conn: sqlite3.Connection, d: str) -> dict:
         readiness, garmin_tr, intensity, load_focus, zones_source,
         hrv_method_today=_hrv_method(flags) if hrv is not None else None,
         hrv_method_usual=usual_hrv_method(conn, d),
+        load_divergence=load_divergence_from_db(conn, d),
     )
     return {
         "date": d,

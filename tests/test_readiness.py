@@ -1302,4 +1302,37 @@ def test_get_workout_context_fills_form_from_readiness_load_when_today_unsynced(
     today = ctx["today"]
     assert today["acute_training_load"] is None
     assert today["load_source"] == "garmin_prev" and today["load_as_of"] == "2026-11-28"
-    assert today["form_pct"] == -38.0 and today["load_status"] == "slight_overreaching"
+    assert today["form_pct"] == -38.3 and today["load_status"] == "slight_overreaching"
+
+
+def test_get_workout_context_fills_form_even_without_a_today_row():
+    """Run before normalization has written today's daily_metrics row at all."""
+    import app.mcp_server as mcp
+    conn = _acwr_conn()
+    now = utc_now()
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "atl", _GARMIN_1128[0], now)
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "ctl", _GARMIN_1128[1], now)
+    conn.execute("DELETE FROM daily_metrics WHERE date='2026-11-29'")
+    conn.commit()
+    conn.close()
+    today = mcp.get_workout_context("2026-11-29")["today"]
+    assert today["load_source"] == "garmin_prev"
+    assert today["form_pct"] == -38.3 and today["load_status"] == "slight_overreaching"
+
+
+def test_garmin_load_exactly_four_days_old_is_not_used():
+    from app.readiness import garmin_load_asof
+    conn = _acwr_conn()
+    now = utc_now()
+    upsert_raw_metric(conn, "2026-11-25", "garmin", "atl", 327.0, now)
+    upsert_raw_metric(conn, "2026-11-25", "garmin", "ctl", 341.0, now)
+    conn.commit()
+    assert garmin_load_asof(conn, "2026-11-29") == (None, None, None)          # 4 days old: excluded
+    assert garmin_load_asof(conn, "2026-11-28")[2] == "2026-11-25"             # 3 days old: included
+    conn.close()
+
+
+def test_no_data_readiness_has_stable_shape():
+    out = compute_readiness(hrv=None, hrv_7d=None, hrv_cv=None, sleep_debt_score=None,
+                            rhr=None, rhr_7d=None, atl=None, ctl=None)
+    assert out["load"] is None and out["load_source"] is None
