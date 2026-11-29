@@ -221,16 +221,6 @@ def test_trimp_coefficient_follows_athlete_sex(monkeypatch):
     assert female < male
 
 
-def test_self_computed_chronic_load_excludes_acute_week():
-    from datetime import date as _d
-    from app.readiness import _ewma_load
-    as_of = _d(2025, 6, 30)
-    # Training only in the last 3 days: coupled chronic sees it, uncoupled doesn't.
-    trimp = {"2025-06-30": 100.0, "2025-06-29": 100.0, "2025-06-28": 100.0}
-    assert _ewma_load(trimp, as_of, 42, 180) > 0
-    assert _ewma_load(trimp, as_of, 42, 180, skip_days=7) == 0
-
-
 # ── compute_readiness: no data ────────────────────────────────────────────────
 
 def test_compute_readiness_no_data_returns_none_score():
@@ -1170,11 +1160,17 @@ def _acwr_conn():
 
 def _legacy_self_ratio(conn, date_str):
     """The pre-fix estimate: EWMA tau 7 / (tau 42, 180 days, acute week excluded)."""
-    from datetime import date as _d
-    from app.readiness import _daily_trimp, _ewma_load, hr_ceiling
+    import math
+    from datetime import date as _d, timedelta as _td
+    from app.readiness import _daily_trimp, hr_ceiling
     t = _daily_trimp(conn, "2026-01-01", date_str, 53.0, hr_ceiling(conn, date_str))
     day = _d.fromisoformat(date_str)
-    return _ewma_load(t, day, 7, 28) / _ewma_load(t, day, 42, 180, skip_days=7)
+
+    def ewma(tau, window, skip=0):
+        w = [math.exp(-i / tau) for i in range(skip, window)]
+        v = [t.get((day - _td(days=i)).isoformat(), 0.0) for i in range(skip, window)]
+        return sum(a * b for a, b in zip(w, v)) / sum(w)
+    return ewma(7, 28) / ewma(42, 180, skip=7)
 
 
 def test_self_estimate_tracks_garmin_acwr_after_marathon_taper():
@@ -1184,7 +1180,7 @@ def test_self_estimate_tracks_garmin_acwr_after_marathon_taper():
     ratio = atl / ctl
     garmin = _GARMIN_1128[0] / _GARMIN_1128[1]
     # The bug: the old definition read ~0.8 (form ≈ +20%) on this data...
-    assert _legacy_self_ratio(conn, "2026-11-28") < 1.0
+    assert garmin - _legacy_self_ratio(conn, "2026-11-28") > 0.3   # old definition: beyond the alert threshold
     # ...the fix lands within the divergence threshold of Garmin's 1.38.
     assert abs(ratio - garmin) <= 0.3, (ratio, garmin)
     conn.close()
@@ -1195,7 +1191,8 @@ def test_self_estimate_morning_of_bad_reading_is_not_fresh():
     from app.readiness import self_computed_load
     conn = _acwr_conn()
     atl, ctl = self_computed_load(conn, "2026-11-29")
-    assert atl / ctl > 1.0          # was 0.76
+    assert 1.1 < atl / ctl < 1.5     # was 0.76 (+24% form); Garmin's morning value was 1.38
+    assert _legacy_self_ratio(conn, "2026-11-29") < 1.1      # old definition read fresh/neutral here
     conn.close()
 
 
@@ -1258,3 +1255,51 @@ def test_load_divergence_flags_when_estimate_and_garmin_disagree():
     assert not load_divergence_from_db(conn, "2026-11-28")["flagged"]
     assert load_divergence_from_db(conn, "2026-11-29") is None
     conn.close()
+
+
+def test_self_estimate_needs_a_full_28_days_of_history():
+    from datetime import date as _d, timedelta as _td
+    from app.readiness import self_computed_load
+    conn = sqlite3.connect(str(db_module.DB_PATH))
+    end = _d(2026, 11, 28)
+    for i in range(10):                      # 10 days of even training only
+        day = (end - _td(days=i)).isoformat()
+        conn.execute("INSERT INTO activities(date, start_time, type, duration_s, avg_hr, canonical_source) "
+                     "VALUES (?,?, 'running', 3000, 135, 'garmin')", (day, day))
+        conn.execute("INSERT INTO daily_metrics(date, resting_hr, max_hr, source_flags_json) VALUES (?,?,?,?)",
+                     (day, 53.0, 160, "{}"))
+    conn.commit()
+    assert self_computed_load(conn, end.isoformat()) == (None, None)    # would be ratio ~2.8
+    conn.close()
+
+
+def test_stale_garmin_load_is_downweighted_and_labelled():
+    from app.readiness import STALE_GARMIN_LOAD_WEIGHT
+    conn = _acwr_conn()
+    now = utc_now()
+    upsert_raw_metric(conn, "2026-11-26", "garmin", "atl", 400.0, now)
+    upsert_raw_metric(conn, "2026-11-26", "garmin", "ctl", 370.0, now)
+    conn.commit()
+    result = readiness_from_db(conn, "2026-11-29")
+    acwr = next(c for c in result["components"] if c["name"] == "ACWR")
+    assert result["load_source"] == "garmin_prev" and result["load"]["as_of"] == "2026-11-26"
+    assert acwr["weight"] == STALE_GARMIN_LOAD_WEIGHT and "as of 2026-11-26" in acwr["detail"]
+    conn.close()
+
+
+def test_get_workout_context_fills_form_from_readiness_load_when_today_unsynced(monkeypatch):
+    """Today's daily_metrics load fields are null but readiness scored Garmin's 11-28 load:
+    form_pct / load_status must not be blank, and must say where they came from."""
+    import app.mcp_server as mcp
+    conn = _acwr_conn()
+    now = utc_now()
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "atl", _GARMIN_1128[0], now)
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "ctl", _GARMIN_1128[1], now)
+    conn.execute("UPDATE daily_metrics SET hrv=30, sleep_score=70 WHERE date='2026-11-29'")
+    conn.commit()
+    conn.close()
+    ctx = mcp.get_workout_context("2026-11-29")
+    today = ctx["today"]
+    assert today["acute_training_load"] is None
+    assert today["load_source"] == "garmin_prev" and today["load_as_of"] == "2026-11-28"
+    assert today["form_pct"] == -38.0 and today["load_status"] == "slight_overreaching"

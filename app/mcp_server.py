@@ -1345,6 +1345,19 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
                 "slight_overreaching" if ratio < 1.5 else
                 "overreaching"
             )
+        # Today's Garmin row is often missing in the morning; readiness then scores Garmin's
+        # latest load (or our estimate). Surface that ratio here too, labelled, so form_pct /
+        # load_status aren't blank while the readiness detail shows an ACWR.
+        rl = readiness.get("load") if isinstance(readiness, dict) else None
+        if ratio is None and rl and rl.get("ratio") is not None:
+            today["load_source"] = rl["source"]
+            today["load_as_of"] = rl.get("as_of")
+            today["form_pct"] = round((1 - rl["ratio"]) * 100, 1)
+            r_ = rl["ratio"]
+            today["load_status"] = (
+                "detraining" if r_ < 0.8 else "maintenance" if r_ < 1.0 else
+                "productive" if r_ < 1.3 else "slight_overreaching" if r_ < 1.5 else "overreaching"
+            )
     today["readiness"] = readiness
     today["sleep_regularity"] = sleep_regularity
     today["illness_risk"] = illness_risk
