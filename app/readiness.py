@@ -71,8 +71,9 @@ Training load: acute:chronic ratio (25%)
   steeply. Like every baseline-relative component, "at your normal" scores
   NEUTRAL_SCORE (65), so an ordinary day reads "Ready", not "Primed". ACWR is contested (mathematical coupling of acute
   into chronic; weak causal evidence for injury), so the self-computed
-  fallback uses the uncoupled form (chronic excludes the acute week), and the
-  weight is moderate.
+  fallback is down-weighted (SELF_LOAD_WEIGHT) and uses Garmin's own windows
+  (7-day vs 28-day mean) so the bands mean the same thing; Garmin's latest
+  load within 3 days is preferred to it.
   Reference: Gabbett, T.J. (2016). "The training-injury prevention paradox:
   should athletes be training smarter and harder?" Br J Sports Med, 50(5),
   273-280.
@@ -283,15 +284,39 @@ def _ewma_load(daily_trimp: dict[str, float], as_of: date, tau_days: float, wind
     return weighted_sum / total_weight if total_weight > 0 else None
 
 
+def _rolling_mean_load(daily_trimp: dict[str, float], as_of: date, start_days_ago: int,
+                       end_days_ago: int) -> float:
+    """Mean daily load over [as_of - (end-1), as_of - start] — rest days count as zero."""
+    total = sum(
+        daily_trimp.get((as_of - timedelta(days=i)).isoformat(), 0.0)
+        for i in range(start_days_ago, end_days_ago)
+    )
+    return total / (end_days_ago - start_days_ago)
+
+
+# Garmin's ACWR is 7-day load over the 28-day average of weekly loads. The fallback must
+# use the same windows, because everything downstream (_ACWR_BAND, load_status, the guide's
+# 0.8-1.3 / >1.5 bands) is calibrated to that definition.
+ACUTE_DAYS = 7
+CHRONIC_DAYS = 28
+
+
 def self_computed_load(conn: sqlite3.Connection, date_str: str) -> tuple[float | None, float | None]:
     """
     Source-agnostic ATL/CTL fallback, derived from our own `activities` table (Banister
     TRIMP) instead of Garmin's proprietary training-status endpoint. Used when Garmin
-    hasn't synced yet for the day, or for Fitbit-only setups, so the TSB/ACWR readiness
-    components don't just vanish (see readiness_from_db).
+    has no recent load at all, or for Fitbit-only setups, so the ACWR readiness
+    component doesn't just vanish (see readiness_from_db).
+
+    Returns (acute, chronic) as mean daily TRIMP over the trailing 7 and 28 days
+    (coupled, like Garmin's). Only the *ratio* is meaningful, and only against the same
+    windows: an earlier version used a TrainingPeaks-style EWMA (tau 7 vs tau 42 over 180
+    days, acute week excluded), which is a *fitness* measure that deliberately remembers
+    the whole marathon build. Against a post-race taper it read ATL/CTL 0.76 (form +24%)
+    on a day Garmin said 1.7 — see tests/test_readiness.py::test_self_estimate_*.
     """
     as_of = date.fromisoformat(date_str)
-    window_start = (as_of - timedelta(days=180)).isoformat()  # ~4x CTL tau of headroom
+    window_start = (as_of - timedelta(days=CHRONIC_DAYS)).isoformat()
 
     hr_row = conn.execute(
         """SELECT resting_hr, max_hr FROM daily_metrics
@@ -307,11 +332,60 @@ def self_computed_load(conn: sqlite3.Connection, date_str: str) -> tuple[float |
     if not daily_trimp:
         return None, None
 
-    atl = _ewma_load(daily_trimp, as_of, tau_days=7, window_days=28)
-    # Uncoupled chronic load: excludes the acute week, so a spike in acute load
-    # isn't partly cancelled by also inflating the chronic denominator (Williams 2017).
-    ctl = _ewma_load(daily_trimp, as_of, tau_days=42, window_days=180, skip_days=7)
+    atl = _rolling_mean_load(daily_trimp, as_of, 0, ACUTE_DAYS)
+    ctl = _rolling_mean_load(daily_trimp, as_of, 0, CHRONIC_DAYS)
     return atl, ctl
+
+
+GARMIN_LOAD_MAX_AGE_DAYS = 3
+
+
+def garmin_load_asof(conn: sqlite3.Connection, date_str: str,
+                     max_age_days: int = GARMIN_LOAD_MAX_AGE_DAYS) -> tuple[float | None, float | None, str | None]:
+    """Garmin's (atl, ctl, as_of_date): the newest day <= date_str with *both* values,
+    within max_age_days. Garmin publishes a day's training status after the morning sync,
+    so first thing in the day today's row is often missing; yesterday's real value is a far
+    better ACWR than a self-estimate (it was 1.38 vs the estimate's 0.76 on 2026-11-29).
+    Never mixes dates between ATL and CTL."""
+    row = conn.execute(
+        """SELECT date,
+                  MAX(CASE WHEN metric='atl' THEN value END),
+                  MAX(CASE WHEN metric='ctl' THEN value END)
+           FROM raw_daily_metrics
+           WHERE source='garmin' AND metric IN ('atl','ctl') AND date <= ? AND date >= date(?, ?)
+           GROUP BY date
+           HAVING MAX(CASE WHEN metric='atl' THEN value END) IS NOT NULL
+              AND MAX(CASE WHEN metric='ctl' THEN value END) IS NOT NULL
+           ORDER BY date DESC LIMIT 1""",
+        (date_str, date_str, f"-{max_age_days} days"),
+    ).fetchone()
+    if not row:
+        return None, None, None
+    return row[1], row[2], row[0]
+
+
+LOAD_DIVERGENCE_THRESHOLD = 0.3
+
+
+def load_divergence_from_db(conn: sqlite3.Connection, date_str: str,
+                            threshold: float = LOAD_DIVERGENCE_THRESHOLD) -> dict | None:
+    """When Garmin's load exists for date_str, compare its ACWR to our self-estimate.
+    Returns None when either is unavailable, else {garmin_ratio, self_ratio, diff, flagged}.
+    flagged = |diff| > threshold, i.e. the two are not measuring the same thing."""
+    g_atl, g_ctl, as_of = garmin_load_asof(conn, date_str, max_age_days=0)
+    if as_of is None or not g_ctl:
+        return None
+    s_atl, s_ctl = self_computed_load(conn, date_str)
+    if s_atl is None or not s_ctl:
+        return None
+    g_ratio, s_ratio = g_atl / g_ctl, s_atl / s_ctl
+    diff = s_ratio - g_ratio
+    return {
+        "garmin_ratio": round(g_ratio, 2),
+        "self_ratio": round(s_ratio, 2),
+        "diff": round(diff, 2),
+        "flagged": abs(diff) > threshold,
+    }
 
 
 # ── monotony / strain, decoupling trend, intensity distribution ──────────────
@@ -739,6 +813,10 @@ def _hrv_band_score(z: float) -> float:
     return _interp(z, _HRV_BAND)
 
 
+# Weight of the ACWR component when it rests on our own estimate rather than Garmin's load.
+SELF_LOAD_WEIGHT = 0.10
+
+
 def compute_readiness(
     hrv: float | None,
     hrv_7d: float | None,
@@ -751,6 +829,7 @@ def compute_readiness(
     load_source: str | None = None,
     hrv_z: float | None = None,
     rhr_sd: float | None = None,
+    load_as_of: str | None = None,
 ) -> dict:
     """
     Compute a composite readiness score 0-100.
@@ -818,7 +897,16 @@ def compute_readiness(
             "detail": rhr_detail,
         })
 
-    load_suffix = " (self-estimated)" if load_source == "self" else ""
+    # Self-estimated load is a different, noisier quantity than Garmin's (backtest vs
+    # Garmin's daily ratio: mean abs error ~0.2), so it counts for less and is labelled.
+    if load_source == "self":
+        load_suffix = " — Garmin load unavailable, using estimate (self-estimated)"
+        load_weight = SELF_LOAD_WEIGHT
+    elif load_source == "garmin_prev":
+        load_suffix = f" (Garmin, as of {load_as_of}; today's not synced yet)"
+        load_weight = 0.25
+    else:
+        load_suffix, load_weight = "", 0.25
 
     # Training load (weight 0.25): acute:chronic ratio (see _ACWR_BAND). Form % =
     # (CTL-ATL)/CTL = 1-ACWR is the same information, so it's reported here rather
@@ -830,7 +918,7 @@ def compute_readiness(
         components.append({
             "name": "ACWR",
             "score": acwr_score,
-            "weight": 0.25,
+            "weight": load_weight,
             "detail": f"ATL/CTL {acwr:.2f}, form {form_pct:+.0f}%{load_suffix}",
         })
 
@@ -852,7 +940,8 @@ def compute_readiness(
     else:
         label, color = "Rest", "#e74c3c"
 
-    return {"score": score, "label": label, "color": color, "components": components}
+    return {"score": score, "label": label, "color": color, "components": components,
+            "load_source": load_source}
 
 
 def _source_flag(source_flags_json: str | None, metric: str) -> str | None:
@@ -932,31 +1021,21 @@ def readiness_from_db(conn: sqlite3.Connection, date_str: str | None = None) -> 
     ).fetchall()
     sleep_debt = _sleep_debt_score(sleep_rows) if sleep_rows else sleep_score
 
-    load_row = conn.execute(
-        """SELECT
-               MAX(CASE WHEN metric='ctl' THEN value END),
-               MAX(CASE WHEN metric='atl' THEN value END)
-           FROM raw_daily_metrics
-           WHERE date=? AND metric IN ('ctl', 'atl')""",
-        (date_str,),
-    ).fetchone()
-    ctl = load_row[0] if load_row else None
-    atl = load_row[1] if load_row else None
-    load_source = "garmin" if (ctl is not None and atl is not None) else None
-
-    # Garmin hasn't synced today's training-status yet (or this is a Fitbit-only
-    # setup): fall back to our own TRIMP-derived ATL/CTL rather than dropping the
-    # TSB/ACWR components entirely, which otherwise biases readiness low until sync
-    # (those components tend to be favorable, so their absence isn't neutral).
-    # Never mix Garmin ATL with self-computed CTL (or vice versa) — same
-    # like-for-like reasoning as the HRV/RHR baseline methodology matching above.
-    if load_source is None:
+    # Prefer Garmin's own load: today's if synced, else the newest of the last few days
+    # (flagged as such). Only with none of that, fall back to our own estimate. Never mix
+    # Garmin ATL with self-computed CTL (or vice versa) — same like-for-like reasoning as
+    # the HRV/RHR baseline methodology matching above.
+    atl, ctl, load_as_of = garmin_load_asof(conn, date_str)
+    load_source = None
+    if load_as_of is not None:
+        load_source = "garmin" if load_as_of == date_str else "garmin_prev"
+    else:
         atl, ctl = self_computed_load(conn, date_str)
         if atl is not None and ctl is not None:
             load_source = "self"
 
     return compute_readiness(hrv, hrv_7d, hrv_cv, sleep_debt, rhr, rhr_7d, atl, ctl, load_source,
-                             hrv_z=hrv_z, rhr_sd=rhr_sd)
+                             hrv_z=hrv_z, rhr_sd=rhr_sd, load_as_of=load_as_of)
 
 
 HRV_BASELINE_DAYS = 60
@@ -1639,6 +1718,7 @@ def consistency_checks(
     hr_zones_source: str | None,
     hrv_method_today: str | None = None,
     hrv_method_usual: str | None = None,
+    load_divergence: dict | None = None,
 ) -> list[dict]:
     """Return [{check, status: 'conflict'|'warning', detail, guidance}] — only the
     checks that fired. An empty list means the sources agree (or there's nothing to
@@ -1685,6 +1765,19 @@ def consistency_checks(
                            f"Garmin training readiness {garmin_training_readiness:.0f}."),
                 "guidance": "Look at the raw HRV/RHR/sleep numbers rather than either score.",
             })
+
+    if load_divergence and load_divergence.get("flagged"):
+        out.append({
+            "check": "load_ratio_vs_garmin",
+            "status": "conflict",
+            "detail": (f"Self-estimated ACWR {load_divergence['self_ratio']:.2f} vs Garmin "
+                       f"{load_divergence['garmin_ratio']:.2f} (differ by "
+                       f"{abs(load_divergence['diff']):.2f}, threshold {LOAD_DIVERGENCE_THRESHOLD})."),
+            "guidance": "Trust Garmin's load (it weights intensity and duration with EPOC; ours "
+                        "is avg-HR TRIMP and understates hard/long sessions). A gap this size "
+                        "means the estimate's inputs are off (HR ceiling, missing activities) — "
+                        "worth investigating, not acting on.",
+        })
 
     if hr_zones_source and hr_zones_source != "garmin":
         out.append({

@@ -1165,6 +1165,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         garmin_load_focus_from_db,
         illness_risk_from_db,
         intensity_distribution_from_db,
+        load_divergence_from_db,
         readiness_from_db,
         sleep_regularity_from_db,
         training_monotony_strain,
@@ -1288,6 +1289,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         intensity_distribution = intensity_distribution_from_db(conn, d)
         garmin_load_focus = garmin_load_focus_from_db(conn, d)
         hrv_method_usual = usual_hrv_method(conn, d)
+        load_divergence = load_divergence_from_db(conn, d)
 
     # ── today ────────────────────────────────────────────────────────────────
     today: dict = {}
@@ -1419,6 +1421,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         today.get("hr_zones_source"),
         hrv_method_today=hrv_method_today if today.get("hrv") is not None else None,
         hrv_method_usual=hrv_method_usual,
+        load_divergence=load_divergence,
     )
 
     # ── aerobic efficiency trend ──────────────────────────────────────────────
@@ -1636,6 +1639,11 @@ planning, and recommendations. The server never fetches weather or sends message
      analysis disagree (empty list = they agree). A `"conflict"` means at least one
      source is wrong: say so in the recommendation and don't act on the disputed
      signal alone — see step 3 rule 0
+   - `readiness.load_source`: where the ACWR component's load came from — `garmin` (today's),
+     `garmin_prev` (Garmin's latest within 3 days; today's not synced yet — still real), or `self`
+     (our own estimate, shown as "Garmin load unavailable — using estimate" and down-weighted).
+     Don't call the athlete fresh/detraining on a `self` ACWR alone; a `load_ratio_vs_garmin`
+     conflict means the estimate is off — go with Garmin's load
    - `recovery_hours`, `sleep_breathing_rate`, `skin_temp_deviation`, `hydration_ml`,
      `lactate_threshold_hr`/`_pace`, `ftp_watts`, `sleep_need_min` (Garmin's need for the
      night just slept; `sleep_need_next_min` is for tonight) — see the metric table below

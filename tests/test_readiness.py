@@ -1130,3 +1130,131 @@ def test_robust_max_hr_is_the_single_ceiling_implementation(tmp_db):
     assert robust_max_hr(conn, "2026-07-01") is None   # no history
     assert hr_ceiling(conn, "2026-07-01") == 190.0      # load calc keeps its fallback
     conn.close()
+
+
+# ── ACWR regression: 2026-11-29 (self-estimate read +24% form; Garmin said 1.7) ──────────
+#
+# Real activities (date, avg_hr, duration_s) from the post-Lausanne-Marathon recovery
+# block, Oct 1 – Nov 28, plus a representative Jun–Sep marathon build (~55 km/week,
+# 4 runs/week at avg HR 130) — the old 180-day, tau-42 chronic load kept remembering it.
+_ACWR_RUNS = """2026-11-28 141 4046;2026-11-26 133 3288;2026-11-25 131 2149;2026-11-24 98 1561;2026-11-23 134 2593;
+2026-11-20 132 1815;2026-11-19 133 2258;2026-11-18 142 2567;2026-11-16 129 2294;2026-11-14 133 3601;2026-11-13 109 1233;
+2026-11-12 125 3692;2026-11-11 133 3761;2026-11-10 130 3456;2026-11-09 133 2450;2026-11-08 127 2101;2026-11-03 111 1223;
+2026-11-02 130 3613;2026-10-29 123 2757;2026-10-25 153 12420;2026-10-24 132 1812;2026-10-21 122 1828;2026-10-20 132 1931;
+2026-10-18 134 3941;2026-10-17 125 2330;2026-10-14 142 3909;2026-10-13 119 3001;2026-10-12 120 1465;2026-10-12 129 3498;
+2026-10-11 134 8102;2026-10-10 127 3001;2026-10-09 130 5301;2026-10-08 123 1762;2026-10-07 87 2064;2026-10-06 142 2761;
+2026-10-05 93 2183;2026-10-05 124 2769;2026-10-04 127 8101;2026-10-03 126 3242;2026-10-02 142 3422;2026-10-01 120 1801"""
+_GARMIN_1128 = (513.0, 371.0)   # Garmin's own acute/chronic for 2026-11-28 (ratio 1.38)
+_GARMIN_1129 = (704.0, 404.0)   # ... and for 2026-11-29 (ratio 1.74), synced after the run
+
+
+def _acwr_conn():
+    from datetime import date as _d, timedelta as _td
+    conn = sqlite3.connect(str(db_module.DB_PATH))
+    rows = [(l.split()[0], int(l.split()[1]), int(l.split()[2]))
+            for l in _ACWR_RUNS.replace("\n", ";").split(";") if l.strip()]
+    d = _d(2026, 9, 30)
+    while d >= _d(2026, 6, 1):                       # summer build: Mon/Wed/Fri/Sun, ~55 min
+        if d.weekday() in (0, 2, 4, 6):
+            rows.append((d.isoformat(), 130, 3300 if d.weekday() != 6 else 6000))
+        d -= _td(days=1)
+    conn.executemany("INSERT INTO activities(date, start_time, type, duration_s, avg_hr, canonical_source) "
+                     "VALUES (?, ?, 'running', ?, ?, 'garmin')", [(r[0], r[0], r[2], r[1]) for r in rows])
+    for i in range(0, 40):                           # resting HR + daily max HR (LTHR 163 athlete)
+        day = (_d(2026, 11, 29) - _td(days=i)).isoformat()
+        conn.execute("INSERT INTO daily_metrics(date, resting_hr, max_hr, source_flags_json) VALUES (?,?,?,?)",
+                     (day, 53.0, 150 + (i % 3) * 10, "{}"))
+    conn.commit()
+    return conn
+
+
+def _legacy_self_ratio(conn, date_str):
+    """The pre-fix estimate: EWMA tau 7 / (tau 42, 180 days, acute week excluded)."""
+    from datetime import date as _d
+    from app.readiness import _daily_trimp, _ewma_load, hr_ceiling
+    t = _daily_trimp(conn, "2026-01-01", date_str, 53.0, hr_ceiling(conn, date_str))
+    day = _d.fromisoformat(date_str)
+    return _ewma_load(t, day, 7, 28) / _ewma_load(t, day, 42, 180, skip_days=7)
+
+
+def test_self_estimate_tracks_garmin_acwr_after_marathon_taper():
+    from app.readiness import self_computed_load
+    conn = _acwr_conn()
+    atl, ctl = self_computed_load(conn, "2026-11-28")
+    ratio = atl / ctl
+    garmin = _GARMIN_1128[0] / _GARMIN_1128[1]
+    # The bug: the old definition read ~0.8 (form ≈ +20%) on this data...
+    assert _legacy_self_ratio(conn, "2026-11-28") < 1.0
+    # ...the fix lands within the divergence threshold of Garmin's 1.38.
+    assert abs(ratio - garmin) <= 0.3, (ratio, garmin)
+    conn.close()
+
+
+def test_self_estimate_morning_of_bad_reading_is_not_fresh():
+    """2026-11-29 morning (activities through 11-28): must not read as +24% form."""
+    from app.readiness import self_computed_load
+    conn = _acwr_conn()
+    atl, ctl = self_computed_load(conn, "2026-11-29")
+    assert atl / ctl > 1.0          # was 0.76
+    conn.close()
+
+
+def test_readiness_uses_previous_garmin_load_when_today_not_synced():
+    conn = _acwr_conn()
+    now = utc_now()
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "atl", _GARMIN_1128[0], now)
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "ctl", _GARMIN_1128[1], now)
+    conn.commit()
+    result = readiness_from_db(conn, "2026-11-29")
+    acwr = next(c for c in result["components"] if c["name"] == "ACWR")
+    assert result["load_source"] == "garmin_prev"
+    assert "1.38" in acwr["detail"] and "as of 2026-11-28" in acwr["detail"]
+    assert acwr["weight"] == 0.25
+    conn.close()
+
+
+def test_readiness_labels_and_downweights_self_estimate():
+    from app.readiness import SELF_LOAD_WEIGHT
+    conn = _acwr_conn()
+    result = readiness_from_db(conn, "2026-11-29")
+    acwr = next(c for c in result["components"] if c["name"] == "ACWR")
+    assert result["load_source"] == "self"
+    assert "Garmin load unavailable" in acwr["detail"]
+    assert acwr["weight"] == SELF_LOAD_WEIGHT < 0.25
+    conn.close()
+
+
+def test_garmin_load_asof_ignores_stale_rows_and_never_mixes_dates():
+    from app.readiness import garmin_load_asof
+    conn = _acwr_conn()
+    now = utc_now()
+    upsert_raw_metric(conn, "2026-11-20", "garmin", "atl", 445.0, now)   # too old
+    upsert_raw_metric(conn, "2026-11-20", "garmin", "ctl", 374.0, now)
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "atl", 513.0, now)   # ctl missing that day
+    conn.commit()
+    assert garmin_load_asof(conn, "2026-11-29") == (None, None, None)
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "ctl", 371.0, now)
+    conn.commit()
+    assert garmin_load_asof(conn, "2026-11-29") == (513.0, 371.0, "2026-11-28")
+    conn.close()
+
+
+def test_load_divergence_flags_when_estimate_and_garmin_disagree():
+    from app.readiness import consistency_checks, load_divergence_from_db
+    conn = _acwr_conn()
+    now = utc_now()
+    # Same-day Garmin load wildly off our estimate (ratio 3.0) -> flagged.
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "atl", 900.0, now)
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "ctl", 300.0, now)
+    conn.commit()
+    div = load_divergence_from_db(conn, "2026-11-28")
+    assert div and div["flagged"] and div["garmin_ratio"] == 3.0
+    out = consistency_checks(None, None, None, None, "garmin", load_divergence=div)
+    assert [c["check"] for c in out] == ["load_ratio_vs_garmin"]
+    # Agreeing values -> nothing, and no Garmin row for the day -> no comparison.
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "atl", *[_GARMIN_1128[0]], now)
+    upsert_raw_metric(conn, "2026-11-28", "garmin", "ctl", *[_GARMIN_1128[1]], now)
+    conn.commit()
+    assert not load_divergence_from_db(conn, "2026-11-28")["flagged"]
+    assert load_divergence_from_db(conn, "2026-11-29") is None
+    conn.close()
