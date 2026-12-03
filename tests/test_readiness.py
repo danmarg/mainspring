@@ -1336,3 +1336,21 @@ def test_no_data_readiness_has_stable_shape():
     out = compute_readiness(hrv=None, hrv_7d=None, hrv_cv=None, sleep_debt_score=None,
                             rhr=None, rhr_7d=None, atl=None, ctl=None)
     assert out["load"] is None and out["load_source"] is None
+
+
+# ── Garmin data staleness ────────────────────────────────────────────────────────────
+
+def test_garmin_data_age_and_stale_warning():
+    from app.readiness import consistency_checks, garmin_data_age_days
+    conn = sqlite3.connect(str(db_module.DB_PATH))
+    assert garmin_data_age_days(conn, "2026-12-03") is None        # no Garmin data ever: nothing to flag
+    upsert_raw_metric(conn, "2026-11-30", "garmin", "steps", 5931.0, utc_now())
+    upsert_raw_metric(conn, "2026-12-02", "google_health", "hrv", 20.0, utc_now())   # other sources don't count
+    conn.commit()
+    age = garmin_data_age_days(conn, "2026-12-03")
+    assert age == 3
+    out = consistency_checks(None, None, None, None, "garmin", garmin_data_age_days=age)
+    assert [c["check"] for c in out] == ["garmin_data_stale"] and out[0]["status"] == "warning"
+    assert consistency_checks(None, None, None, None, "garmin", garmin_data_age_days=2) == []
+    assert garmin_data_age_days(conn, "2026-11-30") == 0
+    conn.close()

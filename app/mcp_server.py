@@ -1162,6 +1162,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         decoupling_trend_from_db,
         _hrv_method,
         consistency_checks,
+        garmin_data_age_days,
         garmin_load_focus_from_db,
         illness_risk_from_db,
         intensity_distribution_from_db,
@@ -1290,6 +1291,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         garmin_load_focus = garmin_load_focus_from_db(conn, d)
         hrv_method_usual = usual_hrv_method(conn, d)
         load_divergence = load_divergence_from_db(conn, d)
+        garmin_age = garmin_data_age_days(conn, d)
 
     # ── today ────────────────────────────────────────────────────────────────
     today: dict = {}
@@ -1435,6 +1437,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         hrv_method_today=hrv_method_today if today.get("hrv") is not None else None,
         hrv_method_usual=hrv_method_usual,
         load_divergence=load_divergence,
+        garmin_data_age_days=garmin_age,
     )
 
     # ── aerobic efficiency trend ──────────────────────────────────────────────

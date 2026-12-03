@@ -89,6 +89,13 @@ print(g.garth.dumps())
 
 Paste the printed JSON string as `GARMINTOKENS` in `.env`. Tokens are long-lived; re-run if they expire.
 
+On Fly the library renews the short-lived access token itself, and Garmin may rotate the refresh token as it does.
+Mainspring therefore keeps the live tokens in `garmin_tokens/` next to the database on the data volume (override with
+`GARMIN_TOKENSTORE`) and seeds that store from `GARMINTOKENS` only when the secret *changes* — so a restart or deploy keeps
+the refreshed tokens, and re-running the script and `fly secrets set GARMINTOKENS=-` replaces them. If login is rejected,
+the import run is recorded as `error` in `import_runs` with instructions, and `get_workout_context` carries a
+`garmin_data_stale` warning once no Garmin data has landed for more than 2 days.
+
 **Option B — email + password:**
 
 ```env
