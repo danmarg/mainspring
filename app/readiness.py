@@ -354,6 +354,23 @@ def garmin_load_asof(conn: sqlite3.Connection, date_str: str,
     return row[1], row[2], row[0]
 
 
+GARMIN_STALE_DAYS = 2
+
+
+def garmin_data_age_days(conn: sqlite3.Connection, date_str: str,
+                         today: date | None = None) -> int | None:
+    """Days since the newest Garmin-sourced daily metric on or before date_str, or None when
+    there is none at all (Fitbit/Google-only setups have nothing to go stale). Measured from
+    min(date_str, today): planning for a future date must not make current data look stale."""
+    row = conn.execute(
+        "SELECT MAX(date) FROM raw_daily_metrics WHERE source='garmin' AND date <= ?", (date_str,)
+    ).fetchone()
+    if not row or not row[0]:
+        return None
+    ref = min(date.fromisoformat(date_str), today or date.today())
+    return max(0, (ref - date.fromisoformat(row[0])).days)
+
+
 LOAD_DIVERGENCE_THRESHOLD = 0.3
 
 
@@ -1724,6 +1741,7 @@ def consistency_checks(
     hrv_method_today: str | None = None,
     hrv_method_usual: str | None = None,
     load_divergence: dict | None = None,
+    garmin_data_age_days: int | None = None,
 ) -> list[dict]:
     """Return [{check, status: 'conflict'|'warning', detail, guidance}] — only the
     checks that fired. An empty list means the sources agree (or there's nothing to
@@ -1770,6 +1788,20 @@ def consistency_checks(
                            f"Garmin training readiness {garmin_training_readiness:.0f}."),
                 "guidance": "Look at the raw HRV/RHR/sleep numbers rather than either score.",
             })
+
+    if garmin_data_age_days is not None and garmin_data_age_days > GARMIN_STALE_DAYS:
+        out.append({
+            "check": "garmin_data_stale",
+            "status": "warning",
+            "detail": (f"No Garmin data has landed for {garmin_data_age_days} days. Garmin-sourced "
+                       f"fields (training load, body battery, stress, VO2max, new activities) are "
+                       f"stale. Fields whose `sources` entry is another provider (e.g. Google "
+                       f"Health sleep/HRV) are not affected — but if Garmin is also your sleep/HRV "
+                       f"source, those are stale too."),
+            "guidance": "Say so in the recommendation. Null Garmin fields mean 'not synced', not "
+                        "zero; recent sessions may be missing from the activity list, so ask the "
+                        "athlete what they did. Tell them to check the importer (Garmin auth).",
+        })
 
     if load_divergence and load_divergence.get("flagged"):
         out.append({

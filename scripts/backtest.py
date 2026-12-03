@@ -30,6 +30,7 @@ from app.normalize import resolve_hr_zones
 from app.readiness import (
     _hrv_method,
     consistency_checks,
+    garmin_data_age_days,
     garmin_load_focus_from_db,
     load_divergence_from_db,
     intensity_distribution_from_db,
@@ -63,6 +64,7 @@ def day_row(conn: sqlite3.Connection, d: str) -> dict:
         hrv_method_today=_hrv_method(flags) if hrv is not None else None,
         hrv_method_usual=usual_hrv_method(conn, d),
         load_divergence=load_divergence_from_db(conn, d),
+        garmin_data_age_days=garmin_data_age_days(conn, d),
     )
     return {
         "date": d,
