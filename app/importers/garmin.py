@@ -51,7 +51,8 @@ class GarminImportError(RuntimeError):
 
 
 _AUTH_HELP = (
-    "Garmin authentication failed — the stored tokens were rejected or expired. Re-run "
+    "Garmin authentication failed — the stored tokens were rejected or expired (or the SSO "
+    "fallback was blocked; check the log for the library's reason). Re-run "
     "`python scripts/garmin_get_tokens.py | fly secrets set GARMINTOKENS=-` locally "
     "(handles MFA); the new secret replaces the token store on the next login."
 )
@@ -75,26 +76,40 @@ def _looks_like_json(value: str) -> bool:
     return value.lstrip().startswith("{")
 
 
+def _token_file(store: str) -> Path:
+    """The token file the library reads/writes for `store`: a directory maps to
+    <dir>/garmin_tokens.json, a path ending in .json is the file itself."""
+    from garminconnect.client.tokens import token_file_path
+    return token_file_path(store)
+
+
 def _seed_token_store(secret: str, store: str) -> None:
     """Write the GARMINTOKENS secret into the token store — but only when the secret is new.
 
     The store holds the *newest* tokens (refreshed in place), so it must win over an
     unchanged secret. A re-minted secret (different hash) must win over a stale store,
-    otherwise `fly secrets set GARMINTOKENS=...` would be silently ignored."""
+    otherwise `fly secrets set GARMINTOKENS=...` would be silently ignored.
+    The marker sits beside the token file (works for a directory or a .json store path)."""
     from garminconnect import Garmin
 
     digest = hashlib.sha256(secret.encode()).hexdigest()
-    marker = Path(store) / ".seeded_from"
+    tokfile = _token_file(store)
+    marker = tokfile.with_name(tokfile.name + ".seeded_from")
     try:
-        if marker.read_text().strip() == digest and any(Path(store).glob("*.json")):
+        if tokfile.exists() and marker.read_text().strip() == digest:
             return
     except OSError:
         pass
     seeder = Garmin(email="", password="")
     seeder.client.loads(secret)
     seeder.client.dump(store)
-    marker.write_text(digest)
-    log.info("garmin: token store seeded from GARMINTOKENS at %s", store)
+    tmp = marker.with_name(marker.name + ".tmp")
+    tmp.write_text(digest)
+    tmp.replace(marker)
+    log.info("garmin: token store seeded from GARMINTOKENS at %s", tokfile)
+
+
+_login_lock = threading.Lock()
 
 
 def _login() -> Any:
@@ -103,7 +118,9 @@ def _login() -> Any:
     Tokens persist in a store on the data volume (see _token_store_dir), seeded from the
     GARMINTOKENS secret whenever that secret changes. GARMINTOKENS may also be a path, in
     which case the library uses it directly. GARMIN_EMAIL + GARMIN_PASSWORD remain a
-    fallback (SSO, no MFA). Raises GarminAuthError with instructions on auth failure."""
+    fallback (SSO, no MFA). If the store can't be seeded (read-only volume, bad path) the
+    inline secret is used directly, as before — losing persistence, not the login.
+    Raises GarminAuthError with instructions on auth failure."""
     from garminconnect import (
         Garmin,
         GarminConnectAuthenticationError,
@@ -114,23 +131,25 @@ def _login() -> Any:
     password = os.getenv("GARMIN_PASSWORD", "")
     secret = os.getenv("GARMINTOKENS", "")
 
-    store: str | None = None
+    tokenstore: str | None = None            # None: library reads GARMINTOKENS (a path) itself
     if not secret or _looks_like_json(secret):
-        store = _token_store_dir()
-        if secret:
-            try:
-                _seed_token_store(secret, store)
-            except Exception as exc:  # unreadable secret: let login() report it
-                log.warning("garmin: could not seed token store: %s", exc)
-
-    client = Garmin(email=email, password=password)
-    try:
-        client.login(tokenstore=store)  # store=None -> library reads GARMINTOKENS (a path)
-        return client
-    except GarminConnectTooManyRequestsError as exc:
-        raise GarminAuthError(f"Garmin rate-limited the login ({exc}); will retry next run.") from exc
-    except GarminConnectAuthenticationError as exc:
-        raise GarminAuthError(f"{_AUTH_HELP} ({exc})") from exc
+        tokenstore = _token_store_dir()
+    with _login_lock:                        # seeding + login are one unit: two threads re-seeding
+        if secret and _looks_like_json(secret):          # right after a secret change would clobber
+            try:                                         # each other's refreshed tokens
+                _seed_token_store(secret, tokenstore)
+            except Exception as exc:
+                log.warning("garmin: token store unusable (%s); using GARMINTOKENS directly, "
+                            "refreshed tokens will not persist", exc)
+                tokenstore = secret
+        client = Garmin(email=email, password=password)
+        try:
+            client.login(tokenstore=tokenstore)
+            return client
+        except GarminConnectTooManyRequestsError as exc:
+            raise GarminAuthError(f"Garmin rate-limited the login ({exc}); will retry next run.") from exc
+        except GarminConnectAuthenticationError as exc:
+            raise GarminAuthError(f"{_AUTH_HELP} ({exc})") from exc
 
 
 def _client(force_refresh: bool = False) -> Any:
@@ -189,11 +208,19 @@ _failures = threading.local()
 
 def _reset_failures() -> None:
     _failures.items = []
+    _failures.ok = 0
+
+
+def _is_auth_failure(err: str) -> bool:
+    low = err.lower()
+    return any(k in low for k in ("authentication", "toomanyrequests", "unauthorized", "401", "403", "429"))
 
 
 def _safe(fn, label: str) -> Any | None:
     try:
-        return fn()
+        result = fn()
+        _failures.ok = getattr(_failures, "ok", 0) + 1
+        return result
     except Exception as exc:
         log.warning("garmin endpoint %s failed: %s", label, exc)
         if not hasattr(_failures, "items"):
@@ -1243,14 +1270,19 @@ def run_import(conn, days: int = WINDOW_DAYS, start_date=None, end_date=None) ->
     conn.commit()
 
     failures = list(getattr(_failures, "items", []))
-    if failures and rows_upserted == 0:
-        # Logging in works but Garmin rejects every call (rate limit, expired session, API
+    succeeded = getattr(_failures, "ok", 0)
+    auth_failure = next((f for f in failures if _is_auth_failure(f[1])), None)
+    if failures and rows_upserted == 0 and (succeeded == 0 or auth_failure):
+        # Logging in works but Garmin rejects the calls (rate limit, expired session, API
         # change): that is a failed run, not an empty one. Without this the run was
-        # recorded status=ok and nobody noticed for days.
-        label, err = failures[0]
-        hint = f" {_AUTH_HELP}" if "uthentication" in err or "401" in err else ""
+        # recorded status=ok and nobody noticed for days. Not raised when some calls
+        # succeeded and the only failures are benign (a 404 on an optional endpoint over
+        # a window that legitimately has no data).
+        label, err = auth_failure or failures[0]
+        hint = f" {_AUTH_HELP}" if auth_failure and "429" not in err and "TooManyRequests" not in err else ""
         raise GarminImportError(
-            f"all {len(failures)} Garmin calls failed, nothing imported; first: {label}: {err}.{hint}"
+            f"{len(failures)} of {len(failures) + succeeded} Garmin calls failed, nothing imported; "
+            f"first: {label}: {err}.{hint}"
         )
     if failures:
         log.warning("garmin import: %d endpoint call(s) failed (first: %s: %s)",

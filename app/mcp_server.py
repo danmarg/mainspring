@@ -1291,7 +1291,10 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         garmin_load_focus = garmin_load_focus_from_db(conn, d)
         hrv_method_usual = usual_hrv_method(conn, d)
         load_divergence = load_divergence_from_db(conn, d)
-        garmin_age = garmin_data_age_days(conn, d)
+        # Only meaningful while Garmin is still the configured source: after moving to another
+        # provider the old garmin rows would otherwise flag "stale" forever.
+        from app.importers.garmin import _configured as _garmin_configured
+        garmin_age = garmin_data_age_days(conn, d) if _garmin_configured() else None
 
     # ── today ────────────────────────────────────────────────────────────────
     today: dict = {}

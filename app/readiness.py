@@ -357,15 +357,18 @@ def garmin_load_asof(conn: sqlite3.Connection, date_str: str,
 GARMIN_STALE_DAYS = 2
 
 
-def garmin_data_age_days(conn: sqlite3.Connection, date_str: str) -> int | None:
+def garmin_data_age_days(conn: sqlite3.Connection, date_str: str,
+                         today: date | None = None) -> int | None:
     """Days since the newest Garmin-sourced daily metric on or before date_str, or None when
-    there is none at all (Fitbit/Google-only setups have nothing to go stale)."""
+    there is none at all (Fitbit/Google-only setups have nothing to go stale). Measured from
+    min(date_str, today): planning for a future date must not make current data look stale."""
     row = conn.execute(
         "SELECT MAX(date) FROM raw_daily_metrics WHERE source='garmin' AND date <= ?", (date_str,)
     ).fetchone()
     if not row or not row[0]:
         return None
-    return (date.fromisoformat(date_str) - date.fromisoformat(row[0])).days
+    ref = min(date.fromisoformat(date_str), today or date.today())
+    return max(0, (ref - date.fromisoformat(row[0])).days)
 
 
 LOAD_DIVERGENCE_THRESHOLD = 0.3
@@ -1790,9 +1793,11 @@ def consistency_checks(
         out.append({
             "check": "garmin_data_stale",
             "status": "warning",
-            "detail": (f"No Garmin data has landed for {garmin_data_age_days} days. Training load, "
-                       f"body battery, stress, VO2max and new activities are stale; Google Health "
-                       f"fields (sleep, HRV, resting HR) are unaffected."),
+            "detail": (f"No Garmin data has landed for {garmin_data_age_days} days. Garmin-sourced "
+                       f"fields (training load, body battery, stress, VO2max, new activities) are "
+                       f"stale. Fields whose `sources` entry is another provider (e.g. Google "
+                       f"Health sleep/HRV) are not affected — but if Garmin is also your sleep/HRV "
+                       f"source, those are stale too."),
             "guidance": "Say so in the recommendation. Null Garmin fields mean 'not synced', not "
                         "zero; recent sessions may be missing from the activity list, so ask the "
                         "athlete what they did. Tell them to check the importer (Garmin auth).",

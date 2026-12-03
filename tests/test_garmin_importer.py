@@ -951,3 +951,64 @@ def test_run_import_partial_failures_still_succeed_and_are_counted(monkeypatch, 
     with patch("app.importers.garmin._client", return_value=client):
         result = run_import(tmp_db, days=1)
     assert result["rows_upserted"] > 0 and result["endpoint_failures"] >= 1
+
+
+def test_login_falls_back_to_inline_secret_when_store_cannot_be_seeded(monkeypatch, token_env):
+    """A valid secret must not stop working because the volume path is unusable."""
+    import app.importers.garmin as g
+    from garminconnect import Garmin
+    seen = []
+    monkeypatch.setattr(Garmin, "login", lambda self, tokenstore=None: seen.append(tokenstore))
+    monkeypatch.setattr(g, "_seed_token_store", lambda secret, store: (_ for _ in ()).throw(OSError("read-only")))
+    secret = _secret("v1")
+    monkeypatch.setenv("GARMINTOKENS", secret)
+    g._login()
+    assert seen == [secret]                       # inline JSON handed to the library directly
+
+
+def test_json_store_path_keeps_refreshed_tokens(monkeypatch, tmp_path):
+    """GARMIN_TOKENSTORE pointing at a .json file: the marker used to be written *inside* it,
+    failed, and every login re-seeded over refreshed tokens."""
+    from app.importers.garmin import _login
+    store = tmp_path / "tokens.json"
+    monkeypatch.setenv("GARMIN_TOKENSTORE", str(store))
+    seen = []
+    _fake_login(monkeypatch, seen)
+    monkeypatch.setenv("GARMINTOKENS", _secret("v1"))
+    _login()
+    store.write_text(_secret("rotated"))
+    _login()
+    assert seen[-1][1] == "refresh-rotated"
+
+
+def test_legacy_garth_files_do_not_count_as_a_seeded_store(monkeypatch, token_env):
+    from app.importers.garmin import _login
+    token_env.mkdir(parents=True)
+    (token_env / "oauth1_token.json").write_text("{}")
+    secret = _secret("v1")
+    (token_env / "garmin_tokens.json.seeded_from").write_text(_hashlib.sha256(secret.encode()).hexdigest())
+    seen = []
+    _fake_login(monkeypatch, seen)
+    monkeypatch.setenv("GARMINTOKENS", secret)
+    _login()                                      # marker matches but there is no real token file
+    assert seen[-1][1] == "refresh-v1"
+
+
+def test_run_import_not_found_on_optional_endpoint_over_empty_window_is_ok(monkeypatch, tmp_db):
+    """Empty window + one 404 on an optional endpoint: not a failed run."""
+    from app.importers.garmin import run_import
+    monkeypatch.setenv("GARMINTOKENS", "fake")
+    client = _stub_client(default=None, get_cycling_ftp=Exception("GarminConnectNotFoundError: 404"))
+    with patch("app.importers.garmin._client", return_value=client):
+        result = run_import(tmp_db, days=1)
+    assert result["rows_upserted"] == 0 and result["endpoint_failures"] >= 1
+
+
+def test_run_import_auth_failure_is_an_error_even_if_other_calls_succeeded(monkeypatch, tmp_db):
+    from app.importers.garmin import GarminImportError, run_import
+    monkeypatch.setenv("GARMINTOKENS", "fake")
+    client = _stub_client(default=None, get_stats=Exception("GarminConnectAuthenticationError: 401"))
+    with patch("app.importers.garmin._client", return_value=client):
+        with pytest.raises(GarminImportError) as exc:
+            run_import(tmp_db, days=1)
+    assert "garmin_get_tokens.py" in str(exc.value)

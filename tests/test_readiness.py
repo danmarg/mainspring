@@ -1341,16 +1341,49 @@ def test_no_data_readiness_has_stable_shape():
 # ── Garmin data staleness ────────────────────────────────────────────────────────────
 
 def test_garmin_data_age_and_stale_warning():
+    from datetime import date as _d
     from app.readiness import consistency_checks, garmin_data_age_days
     conn = sqlite3.connect(str(db_module.DB_PATH))
-    assert garmin_data_age_days(conn, "2026-12-03") is None        # no Garmin data ever: nothing to flag
+    assert garmin_data_age_days(conn, "2026-12-03", today=_d(2026, 12, 3)) is None        # no Garmin data ever: nothing to flag
     upsert_raw_metric(conn, "2026-11-30", "garmin", "steps", 5931.0, utc_now())
     upsert_raw_metric(conn, "2026-12-02", "google_health", "hrv", 20.0, utc_now())   # other sources don't count
     conn.commit()
-    age = garmin_data_age_days(conn, "2026-12-03")
+    age = garmin_data_age_days(conn, "2026-12-03", today=_d(2026, 12, 3))
     assert age == 3
     out = consistency_checks(None, None, None, None, "garmin", garmin_data_age_days=age)
     assert [c["check"] for c in out] == ["garmin_data_stale"] and out[0]["status"] == "warning"
     assert consistency_checks(None, None, None, None, "garmin", garmin_data_age_days=2) == []
     assert garmin_data_age_days(conn, "2026-11-30") == 0
     conn.close()
+
+
+def test_garmin_data_age_is_measured_from_today_not_a_future_planning_date():
+    from datetime import date as _d, timedelta as _td
+    from app.readiness import garmin_data_age_days
+    conn = sqlite3.connect(str(db_module.DB_PATH))
+    today = _d(2026, 12, 3)
+    upsert_raw_metric(conn, (today - _td(days=1)).isoformat(), "garmin", "steps", 100.0, utc_now())
+    conn.commit()
+    # planning 5 days ahead: data from yesterday is not "6 days stale"
+    assert garmin_data_age_days(conn, (today + _td(days=5)).isoformat(), today=today) == 1
+    conn.close()
+
+
+def test_stale_warning_only_while_garmin_is_configured(monkeypatch):
+    """Historical garmin rows from before a move to another provider must not warn forever."""
+    from datetime import date as _d, timedelta as _td
+    import app.mcp_server as mcp
+    conn = sqlite3.connect(str(db_module.DB_PATH))
+    today = _d.today()
+    conn.execute("INSERT INTO daily_metrics(date, hrv, sleep_score, resting_hr, source_flags_json) "
+                 "VALUES (?,?,?,?,?)", (today.isoformat(), 30.0, 70.0, 55.0, "{}"))
+    upsert_raw_metric(conn, (today - _td(days=9)).isoformat(), "garmin", "steps", 100.0, utc_now())
+    conn.commit()
+    conn.close()
+    for var in ("GARMINTOKENS", "GARMIN_EMAIL", "GARMIN_PASSWORD"):
+        monkeypatch.delenv(var, raising=False)
+    checks = mcp.get_workout_context(today.isoformat())["today"].get("consistency_checks", [])
+    assert "garmin_data_stale" not in [c["check"] for c in checks]
+    monkeypatch.setenv("GARMINTOKENS", "fake")
+    checks = mcp.get_workout_context(today.isoformat())["today"].get("consistency_checks", [])
+    assert "garmin_data_stale" in [c["check"] for c in checks]

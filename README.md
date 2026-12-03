@@ -94,7 +94,9 @@ Mainspring therefore keeps the live tokens in `garmin_tokens/` next to the datab
 `GARMIN_TOKENSTORE`) and seeds that store from `GARMINTOKENS` only when the secret *changes* — so a restart or deploy keeps
 the refreshed tokens, and re-running the script and `fly secrets set GARMINTOKENS=-` replaces them. If login is rejected,
 the import run is recorded as `error` in `import_runs` with instructions, and `get_workout_context` carries a
-`garmin_data_stale` warning once no Garmin data has landed for more than 2 days.
+`garmin_data_stale` warning once no Garmin data has landed for more than 2 days (while Garmin is configured).
+The token store lives on the volume but outside the SQLite file, so Litestream does not replicate it: after a volume
+restore it is re-seeded from `GARMINTOKENS`, so re-mint that secret if it is old.
 
 **Option B — email + password:**
 
