@@ -17,7 +17,7 @@ from fastapi import APIRouter, Cookie, Form, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 
-from app import auth
+from app import auth, travel
 from app.db import db, DEFAULT_SOURCE_PRIORITY
 from app.readiness import _latest_lthr, _latest_zone_bounds, _lt1_setting, split_sessions
 from app.readiness import alertness_curve, average_wake_hour_from_db, circadian_peak_hour_from_db, illness_risk_from_db, readiness_from_db, sleep_regularity_from_db, hr_ceiling, trimp_from_hr_samples, zone_weighted_training_load_rows
@@ -1387,6 +1387,11 @@ def overview(request: Request,
             ORDER BY date
         """, (today, today))
 
+        # Travel and other disruptions, and any jet lag plan covering today
+        today_date = date.fromisoformat(today)
+        travel_plans = travel.travel_plans(conn, today_date)
+        disruption_ctx = travel.disruptions_context(conn, today_date, travel_plans)
+
         next_event_row = conn.execute(
             "SELECT date, type, description, goal_description FROM training_events "
             "WHERE status='upcoming' AND date >= ? ORDER BY date LIMIT 1",
@@ -1403,6 +1408,16 @@ def overview(request: Request,
             "goal": next_event_row[3],
             "days_away": days_away,
         }
+
+    disruptions = disruption_ctx["active"] + disruption_ctx["upcoming"]
+    jet_lag = travel.plan_day(travel_plans, today_date)
+    # While the body clock is shifted, the alertness peak moves with it, and the bedtime
+    # anchor comes from the plan: the trailing average wake time mixes two time zones'
+    # mornings for about a week after a long flight.
+    circadian_peak = (circadian_peak + travel.local_offset_shift_h(jet_lag)) % 24
+    plan_wake = _jet_lag_wake_hour(travel_plans, today_date)
+    if plan_wake is not None:
+        bedtime_wake_hour = plan_wake
 
     # Acute sleep debt over the last 3 nights (vs your typical night, see
     # _sleep_profile), repaid at up to 1h/night so a large deficit spreads
@@ -1472,6 +1487,8 @@ def overview(request: Request,
         "illness_risk": illness_risk,
         "today_info": today_info,
         "next_event": next_event,
+        "disruptions": disruptions,
+        "jet_lag": jet_lag,
         "today_calories": today_calories,
         "today_protein": today_macros.get("protein_g"),
         "today_carbs": today_macros.get("carbs_g"),
@@ -1496,6 +1513,23 @@ def overview(request: Request,
 
 
 # ── trends ────────────────────────────────────────────────────────────────────
+
+def _jet_lag_wake_hour(plans: list[dict], today: date) -> float | None:
+    """Wake time to anchor tonight's bedtime on during and just after a jet lag plan:
+    tomorrow's planned wake, or the usual one for a week after the plan ends. None when
+    no plan is near, so the trailing average applies."""
+    tomorrow = travel.plan_day(plans, today + timedelta(days=1))
+    hhmm = tomorrow["today"]["target_wake"] if tomorrow else None
+    if hhmm is None:
+        week_ago = (today - timedelta(days=7)).isoformat()
+        near = [p for p in plans if p["days"] and p["days"][0]["date"] <= today.isoformat()
+                and p["days"][-1]["date"] >= week_ago]
+        if not near:
+            return None
+        hhmm = near[-1]["habitual"]["wake"]
+    h, m = (int(x) for x in hhmm.split(":"))
+    return h + m / 60
+
 
 @router.get("/trends", response_class=HTMLResponse)
 def trends(request: Request, days: str = "30",

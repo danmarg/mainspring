@@ -1157,13 +1157,10 @@ def delete_training_event(event_id: int) -> str:
 
 
 # ── training disruptions ─────────────────────────────────────────────────────
+# Shared logic (and the jet lag model) lives in app/travel.py so the dashboard can use
+# it without importing this module.
 
-_DISRUPTION_KINDS = ("travel", "illness", "injury", "work", "other")
-_DISRUPTION_IMPACTS = ("no_training", "reduced", "schedule_only")
-# How far ahead / behind get_workout_context looks: far enough to move a quality
-# session around a trip, and to explain post-flight HRV/sleep dips for a few days.
-DISRUPTION_LOOKAHEAD_DAYS = 14
-DISRUPTION_AFTERMATH_DAYS = 3
+from app import travel as _travel
 
 
 def _validate_disruption(start_date, end_date, kind, impact) -> Optional[str]:
@@ -1179,10 +1176,10 @@ def _validate_disruption(start_date, end_date, kind, impact) -> Optional[str]:
             return f"Error: end_date must be YYYY-MM-DD, got '{end_date}'"
         if end < start:
             return f"Error: end_date {end_date} is before start_date {start_date}"
-    if kind not in _DISRUPTION_KINDS:
-        return f"Error: kind must be one of {', '.join(_DISRUPTION_KINDS)}"
-    if impact not in _DISRUPTION_IMPACTS:
-        return f"Error: impact must be one of {', '.join(_DISRUPTION_IMPACTS)}"
+    if kind not in _travel.DISRUPTION_KINDS:
+        return f"Error: kind must be one of {', '.join(_travel.DISRUPTION_KINDS)}"
+    if impact not in _travel.DISRUPTION_IMPACTS:
+        return f"Error: impact must be one of {', '.join(_travel.DISRUPTION_IMPACTS)}"
     return None
 
 
@@ -1195,12 +1192,19 @@ def _home_today() -> str:
     return datetime.now(tz).date().isoformat()
 
 
-def _disruption_row(r) -> dict:
-    return {"id": r[0], "start_date": r[1], "end_date": r[2], "kind": r[3],
-            "impact": r[4], "description": r[5]}
-
-
-_DISRUPTION_COLS = "id, start_date, end_date, kind, impact, description"
+def _jet_lag_summary(conn, disruption_id: int) -> str:
+    """One line about the jet lag plan for a flight just saved, or ''."""
+    plans = _travel.travel_plans(conn, date_cls.fromisoformat(_home_today()))
+    plan = next((p for p in plans if p["disruption_id"] == disruption_id), None)
+    if plan is None:
+        return ""
+    way = "eastward" if plan["shift_h"] > 0 else "westward"
+    if plan["antidromic"]:
+        way = "the long way round (delaying)"
+    line = (f" Jet lag plan: {abs(plan['shift_h']):g}h {way}, from {plan['plan_start']}")
+    if plan["expected_adapted_date"]:
+        line += f", adjusted by about {plan['expected_adapted_date']}"
+    return line + " — see get_jet_lag_plan."
 
 
 @mcp.tool()
@@ -1210,22 +1214,40 @@ def add_disruption(
     kind: str = "travel",
     impact: str = "reduced",
     end_date: Optional[str] = None,
+    origin_tz: Optional[str] = None,
+    dest_tz: Optional[str] = None,
+    depart: Optional[str] = None,
+    arrive: Optional[str] = None,
 ) -> str:
     """Record something that disrupts training over a date range: a flight or trip,
     illness, injury, a busy work week. Unlike a training event it never affects
     taper/phase; get_workout_context shows it while active, up to 14 days ahead, and
-    for 3 days after it ends (post-travel HRV/sleep dips).
-    Dates are local YYYY-MM-DD. end_date defaults to start_date (a single day);
-    pass end_date='open' for something ongoing with no known end (e.g. an injury).
+    for 3 days after it ends (longer while a jet lag plan still runs).
+    Dates are local YYYY-MM-DD. end_date defaults to start_date (a single day), or to
+    the arrival date for a flight; pass end_date='open' for something ongoing with no
+    known end (e.g. an injury).
     kind: 'travel' | 'illness' | 'injury' | 'work' | 'other'.
     impact: 'no_training' (no session possible) | 'reduced' (short/easy only) |
     'schedule_only' (training is fine, timing or location changes).
-    description: the specifics planning needs, e.g. 'Flight ZRH→PHL dep 10:15,
-    6h westward; early airport start, no run'."""
+    description: the specifics planning needs, e.g. 'Flight ZRH→PHL; early airport
+    start, no run'.
+    Flights (kind='travel'): also pass origin_tz and dest_tz (IANA names, e.g.
+    'Europe/Zurich', 'America/New_York'), depart (local time at the origin) and arrive
+    (local time at the destination), both 'YYYY-MM-DDTHH:MM'. One entry per flight leg
+    that changes timezone; that enables the jet lag plan (get_jet_lag_plan), which also
+    flows into get_workout_context, the daily email and the dashboard."""
+    err = _travel.validate_flight(origin_tz, dest_tz, depart, arrive)
+    if err:
+        return err
+    has_flight = origin_tz is not None
+    if has_flight and kind != "travel":
+        return "Error: flight details only go on kind='travel'"
     if end_date == "open":
         end_date = None
     elif end_date is None:
         end_date = start_date
+        if has_flight:
+            end_date = max(start_date, arrive[:10])
     err = _validate_disruption(start_date, end_date, kind, impact)
     if err:
         return err
@@ -1234,37 +1256,41 @@ def add_disruption(
         # A client that retries after a transport error would otherwise add a twin.
         dup = conn.execute(
             "SELECT id FROM training_disruptions WHERE start_date=? AND end_date IS ? "
-            "AND kind=? AND impact=? AND description=?",
-            (start_date, end_date, kind, impact, description),
+            "AND kind=? AND impact=? AND description=? AND depart_local IS ?",
+            (start_date, end_date, kind, impact, description, depart),
         ).fetchone()
         if dup:
             return f"Disruption #{dup[0]} already exists ({kind}, {impact}) {span}: {description}"
         cur = conn.execute(
-            "INSERT INTO training_disruptions(start_date, end_date, kind, impact, description, created_at) "
-            "VALUES (?,?,?,?,?,?)",
-            (start_date, end_date, kind, impact, description, utc_now()),
+            "INSERT INTO training_disruptions(start_date, end_date, kind, impact, description, "
+            "created_at, origin_tz, dest_tz, depart_local, arrive_local) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (start_date, end_date, kind, impact, description, utc_now(),
+             origin_tz, dest_tz, depart, arrive),
         )
-    return f"Added disruption #{cur.lastrowid} ({kind}, {impact}) {span}: {description}"
+        new_id = cur.lastrowid
+        summary = _jet_lag_summary(conn, new_id) if has_flight else ""
+    return f"Added disruption #{new_id} ({kind}, {impact}) {span}: {description}.{summary}"
 
 
 @mcp.tool()
 @_clean_output
 def list_disruptions(include_past: bool = False) -> list:
     """List training disruptions. By default only those still active or upcoming
-    (end_date today or later, or open-ended); include_past=True returns all."""
+    (end_date today or later, or open-ended); include_past=True returns all.
+    end_date null = ongoing. Flights carry a `flight` object."""
     with db() as conn:
         if include_past:
             rows = conn.execute(
-                f"SELECT {_DISRUPTION_COLS} FROM training_disruptions ORDER BY start_date, id"
+                f"SELECT {_travel.DISRUPTION_COLS} FROM training_disruptions ORDER BY start_date, id"
             ).fetchall()
         else:
             today = _home_today()
             rows = conn.execute(
-                f"SELECT {_DISRUPTION_COLS} FROM training_disruptions "
+                f"SELECT {_travel.DISRUPTION_COLS} FROM training_disruptions "
                 "WHERE end_date IS NULL OR end_date >= ? ORDER BY start_date, id",
                 (today,),
             ).fetchall()
-    return [_disruption_row(r) for r in rows]
+    return [_travel.disruption_row(r) for r in rows]
 
 
 @mcp.tool()
@@ -1275,19 +1301,26 @@ def amend_disruption(
     kind: Optional[str] = None,
     impact: Optional[str] = None,
     description: Optional[str] = None,
+    origin_tz: Optional[str] = None,
+    dest_tz: Optional[str] = None,
+    depart: Optional[str] = None,
+    arrive: Optional[str] = None,
+    clear_flight: bool = False,
 ) -> str:
     """Change fields of a disruption; omitted fields keep their value.
     end_date='open' makes it open-ended; set an end_date to close an ongoing one.
     Moving start_date without an end_date shifts a dated end by the same number of
-    days, so a rescheduled flight or trip keeps its length."""
+    days, so a rescheduled flight or trip keeps its length. Flight fields (origin_tz,
+    dest_tz, depart, arrive — see add_disruption) can be changed one at a time, e.g. a
+    new departure time; clear_flight=True removes them."""
     with db() as conn:
         row = conn.execute(
-            f"SELECT {_DISRUPTION_COLS} FROM training_disruptions WHERE id=?",
+            f"SELECT {_travel.DISRUPTION_COLS} FROM training_disruptions WHERE id=?",
             (disruption_id,),
         ).fetchone()
         if not row:
             return f"Error: no disruption with id {disruption_id}"
-        cur_ = _disruption_row(row)
+        cur_ = _travel.disruption_row(row)
         if start_date is not None and end_date is None and cur_["end_date"] is not None:
             try:
                 shift = date_cls.fromisoformat(start_date) - date_cls.fromisoformat(cur_["start_date"])
@@ -1305,13 +1338,26 @@ def amend_disruption(
         err = _validate_disruption(new["start_date"], new["end_date"], new["kind"], new["impact"])
         if err:
             return err
+        old_f = {} if clear_flight else (cur_.get("flight") or {})
+        f = {
+            "origin_tz": origin_tz if origin_tz is not None else old_f.get("origin_tz"),
+            "dest_tz": dest_tz if dest_tz is not None else old_f.get("dest_tz"),
+            "depart": depart if depart is not None else old_f.get("depart"),
+            "arrive": arrive if arrive is not None else old_f.get("arrive"),
+        }
+        err = _travel.validate_flight(f["origin_tz"], f["dest_tz"], f["depart"], f["arrive"])
+        if err:
+            return err
+        if f["origin_tz"] is not None and new["kind"] != "travel":
+            return "Error: flight details only go on kind='travel'"
         conn.execute(
             "UPDATE training_disruptions SET start_date=?, end_date=?, kind=?, impact=?, "
-            "description=? WHERE id=?",
-            (new["start_date"], new["end_date"], new["kind"], new["impact"],
-             new["description"], disruption_id),
+            "description=?, origin_tz=?, dest_tz=?, depart_local=?, arrive_local=? WHERE id=?",
+            (new["start_date"], new["end_date"], new["kind"], new["impact"], new["description"],
+             f["origin_tz"], f["dest_tz"], f["depart"], f["arrive"], disruption_id),
         )
-    return f"Updated disruption #{disruption_id}"
+        summary = _jet_lag_summary(conn, disruption_id) if f["origin_tz"] else ""
+    return f"Updated disruption #{disruption_id}.{summary}"
 
 
 @mcp.tool()
@@ -1327,35 +1373,41 @@ def delete_disruption(disruption_id: int) -> str:
     return f"Deleted disruption #{disruption_id} ({existing[0]})"
 
 
-def _disruptions_context(conn, today_obj) -> dict:
-    """Disruptions relevant to planning on today_obj, split into active (covers today),
-    upcoming (starts within DISRUPTION_LOOKAHEAD_DAYS) and recent (ended within
-    DISRUPTION_AFTERMATH_DAYS), each with day offsets so nobody does date math."""
-    from datetime import timedelta
-    d = today_obj.isoformat()
-    horizon = (today_obj + timedelta(days=DISRUPTION_LOOKAHEAD_DAYS)).isoformat()
-    since = (today_obj - timedelta(days=DISRUPTION_AFTERMATH_DAYS)).isoformat()
-    rows = conn.execute(
-        f"SELECT {_DISRUPTION_COLS} FROM training_disruptions "
-        "WHERE start_date <= ? AND (end_date IS NULL OR end_date >= ?) "
-        "ORDER BY start_date, id",
-        (horizon, since),
-    ).fetchall()
-    out: dict = {"active": [], "upcoming": [], "recent": []}
-    for r in rows:
-        item = _disruption_row(r)
-        start = date_cls.fromisoformat(item["start_date"])
-        end = date_cls.fromisoformat(item["end_date"]) if item["end_date"] else None
-        if start > today_obj:
-            item["days_until"] = (start - today_obj).days
-            out["upcoming"].append(item)
-        elif end is not None and end < today_obj:
-            item["days_since_end"] = (today_obj - end).days
-            out["recent"].append(item)
+@mcp.tool()
+@_clean_output
+def get_jet_lag_plan(disruption_id: Optional[int] = None) -> dict:
+    """Day-by-day jet lag plan for flights logged with add_disruption flight details.
+    Without disruption_id: every plan that hasn't finished yet. Each day (local date at
+    `tz`) gives target_wake / target_bed, when to seek and avoid bright light,
+    caffeine_cutoff, the train_window where exercise helps shift the clock, and notes
+    (pre-flight sleep shifts, in-flight sleep). body_clock_offset_h = how far the body
+    clock runs ahead (+) or behind (−) local time that morning; remaining_shift_h = how
+    much is left. Plans run from a few days before departure (pre-flight sleep shift)
+    until the estimated adjustment date; consecutive trips chain, so a return flight
+    starts from wherever the outbound trip left the body clock.
+    The model estimates the body clock from usual sleep times and standard
+    re-entrainment rates (~1h/day eastward, ~1.5h/day westward), assuming the plan is
+    followed: it doesn't measure the body clock. `sleep_vs_plan` compares actual wake
+    times after arrival with the plan; off_plan=true means the estimate is likely
+    optimistic."""
+    today = date_cls.fromisoformat(_home_today())
+    with db() as conn:
+        plans = _travel.travel_plans(conn, today)
+        if disruption_id is not None:
+            plans = [p for p in plans if p["disruption_id"] == disruption_id]
+            if not plans:
+                return {"error": f"no jet lag plan for disruption {disruption_id} (not a recent or "
+                                 "upcoming flight with flight details, or under a 3h shift)"}
         else:
-            item["day_of"] = (today_obj - start).days + 1
-            out["active"].append(item)
-    return out
+            plans = [p for p in plans if p["days"] and p["days"][-1]["date"] >= today.isoformat()]
+        out = []
+        for p in plans:
+            item = _travel.public_plan(p)
+            tracking = _travel.sleep_vs_plan(conn, p, today)
+            if tracking:
+                item["sleep_vs_plan"] = tracking
+            out.append(item)
+    return {"plans": out}
 
 
 @mcp.tool()
@@ -1508,7 +1560,9 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         garmin_load_focus = garmin_load_focus_from_db(conn, d)
         hrv_method_usual = usual_hrv_method(conn, d)
         load_divergence = load_divergence_from_db(conn, d)
-        disruptions = _disruptions_context(conn, today_obj)
+        travel_plans = _travel.travel_plans(conn, today_obj)
+        disruptions = _travel.disruptions_context(conn, today_obj, travel_plans)
+        jet_lag = _travel.jet_lag_context(travel_plans, today_obj)
         # Only meaningful while Garmin is still the configured source: after moving to another
         # provider the old garmin rows would otherwise flag "stale" forever.
         from app.importers.garmin import _configured as _garmin_configured
@@ -1738,6 +1792,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         "recent_activities": recent_activities,
         "recent_soreness": recent_soreness,
         "disruptions": disruptions,
+        "jet_lag": jet_lag,
     }
 
 
@@ -1758,7 +1813,7 @@ def render_daily_email(
     tool unchanged (subject, htmlBody=html, body=text); never edit the markup.
 
     The server fills in everything data-derived itself (readiness, sleep, HRV, illness
-    risk, week volume, 7-day readiness trend) and owns all HTML, colors and text contrast
+    risk, week volume, 7-day readiness trend, today's jet lag plan) and owns all HTML, colors and text contrast
     — pass only your own decisions and prose. `date` is required: use the athlete's local
     date, the same one passed to claim_daily_recommendation.
 
@@ -1895,6 +1950,12 @@ planning, and recommendations. The server never fetches weather or sends message
      (starts within 14 days, `days_until`) and `recent` (ended within 3 days,
      `days_since_end`). `end_date: null` = ongoing (open-ended), not missing. `impact`: `no_training` | `reduced` (short/easy only) |
      `schedule_only` (timing/location changes, training itself is fine) — see rule 3
+   - `jet_lag.today`: today's entry of a jet lag plan (only for flights logged with
+     flight details; see get_jet_lag_plan): target_wake/target_bed, seek_light /
+     avoid_light windows, caffeine_cutoff, `train_window` (when exercise helps move the
+     body clock the right way), `body_clock_offset_h` (body ahead + / behind − local
+     time), `remaining_shift_h`, `day`/`of_days`. `jet_lag.upcoming`: plans starting
+     within 3 days (pre-flight sleep shifts start before departure)
    - `training_monotony_strain`: Foster's monotony (mean/SD of trailing-7-day daily
      load) and strain (sum × monotony). `band: "elevated"` means load has been spread
      too evenly across the week — no easy/hard contrast — a distinct overtraining
@@ -1958,7 +2019,11 @@ planning, and recommendations. The server never fetches weather or sends message
       travel still `active` on day 2+), expect HRV, resting HR, sleep and illness_risk
       to read worse for ~1-3 days, more after overnight or long-haul eastward flights:
       favour easy running then and don't read those dips as illness or overreaching on
-      their own. Mention the disruption in the recommendation's reasoning
+      their own. Mention the disruption in the recommendation's reasoning.
+      With `jet_lag.today`: put the session inside `train_window` when practical and
+      say when (exercise at the wrong body time shifts the clock the wrong way). Keep
+      travel and arrival days easy; hold quality sessions until `remaining_shift_h` is
+      at most about half the trip's shift, and then schedule them in `train_window`
    Then consider in order:
    a. form_pct: positive → fine to go hard; below about −30% → favour recovery. If `today.load_source`
       is `self`, this is our own estimate — don't use it to justify going hard or adding load
@@ -2063,12 +2128,22 @@ When an event is done: `complete_training_event(id, result='3:52:14')`.
 Training events are only for races/targets the athlete trains toward — never log a
 flight or trip as one (it would read as a race: taper, `near_race`). Use disruptions:
 ```
-add_disruption('2026-12-18', 'Flight ZRH→PHL dep 10:15; early airport start', kind='travel', impact='no_training')
+add_disruption('2026-12-18', 'Flight ZRH→PHL; early airport start', kind='travel', impact='no_training',
+               origin_tz='Europe/Zurich', dest_tz='America/New_York',
+               depart='2026-12-18T10:15', arrive='2026-12-18T13:20')
 add_disruption('2027-01-04', 'Work offsite, hotel gym only', kind='work', impact='schedule_only', end_date='2027-01-08')
 add_disruption('2027-02-01', 'Left knee niggle — no downhills', kind='injury', end_date='open')
 ```
 `list_disruptions()` shows active/upcoming ones; `amend_disruption` (e.g. set an
-end_date when an open-ended one clears) and `delete_disruption` fix them.
+end_date when an open-ended one clears, or a new departure time) and
+`delete_disruption` fix them.
+
+For flights, always pass the flight details (both timezones as IANA names, local
+departure and arrival times; one entry per leg that changes timezone). They enable a
+jet lag plan for shifts of 3h or more: `get_jet_lag_plan()` returns it day by day, and
+`get_workout_context`, the daily email and the dashboard show today's part of it. When
+relaying a plan, give the times in the local clock of each day's `tz`, mention the
+pre-flight sleep shifts early enough to act on, and say it's an estimate.
 
 ---
 

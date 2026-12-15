@@ -187,6 +187,14 @@ _ADDED_MANUAL_LOGS_COLUMNS = [
 ]
 
 
+_ADDED_TRAINING_DISRUPTIONS_COLUMNS = [
+    ("origin_tz", "TEXT"),
+    ("dest_tz", "TEXT"),
+    ("depart_local", "TEXT"),
+    ("arrive_local", "TEXT"),
+]
+
+
 def _add_missing_columns(conn: sqlite3.Connection) -> None:
     existing = {row[1] for row in conn.execute("PRAGMA table_info(daily_metrics)")}
     for col, col_type in _ADDED_DAILY_METRICS_COLUMNS:
@@ -214,6 +222,11 @@ def _add_missing_columns(conn: sqlite3.Connection) -> None:
     for col, col_type in _ADDED_MANUAL_LOGS_COLUMNS:
         if col not in existing:
             conn.execute(f"ALTER TABLE manual_logs ADD COLUMN {col} {col_type}")
+
+    existing = {row[1] for row in conn.execute("PRAGMA table_info(training_disruptions)")}
+    for col, col_type in _ADDED_TRAINING_DISRUPTIONS_COLUMNS:
+        if existing and col not in existing:
+            conn.execute(f"ALTER TABLE training_disruptions ADD COLUMN {col} {col_type}")
 
     conn.commit()
 
