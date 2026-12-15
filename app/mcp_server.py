@@ -23,6 +23,7 @@ import math
 import os
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from datetime import date as date_cls  # unshadowed alias: some tools take a `date` parameter
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -1070,6 +1071,9 @@ def get_training_goals() -> dict:
     }
 
 
+_TRAINING_EVENT_TYPES = ("marathon", "half_marathon", "10k", "5k", "triathlon", "cycling_event", "other")
+
+
 @mcp.tool()
 def add_training_event(
     date: str,
@@ -1079,7 +1083,16 @@ def add_training_event(
 ) -> str:
     """Add a goal race or target event.
     type: 'marathon' | 'half_marathon' | '10k' | '5k' | 'triathlon' | 'cycling_event' | 'other'.
-    goal_description: e.g. 'sub-4h', 'finish', 'PR'. date is YYYY-MM-DD."""
+    goal_description: e.g. 'sub-4h', 'finish', 'PR'. date is YYYY-MM-DD.
+    Only for events the athlete trains toward: the next one drives taper/phase logic.
+    Travel, illness, injury or a busy week go in add_disruption instead."""
+    if type not in _TRAINING_EVENT_TYPES:
+        return (f"Error: type must be one of {', '.join(_TRAINING_EVENT_TYPES)}. "
+                "For travel or anything else that disrupts training, use add_disruption.")
+    try:
+        date_cls.fromisoformat(date)
+    except ValueError:
+        return f"Error: date must be YYYY-MM-DD, got '{date}'"
     with db() as conn:
         cur = conn.execute(
             "INSERT INTO training_events(date, type, description, goal_description, status, created_at) "
@@ -1143,6 +1156,208 @@ def delete_training_event(event_id: int) -> str:
     return f"Deleted training event #{event_id} ({existing[0]})"
 
 
+# ── training disruptions ─────────────────────────────────────────────────────
+
+_DISRUPTION_KINDS = ("travel", "illness", "injury", "work", "other")
+_DISRUPTION_IMPACTS = ("no_training", "reduced", "schedule_only")
+# How far ahead / behind get_workout_context looks: far enough to move a quality
+# session around a trip, and to explain post-flight HRV/sleep dips for a few days.
+DISRUPTION_LOOKAHEAD_DAYS = 14
+DISRUPTION_AFTERMATH_DAYS = 3
+
+
+def _validate_disruption(start_date, end_date, kind, impact) -> Optional[str]:
+    """Return an error string, or None when the fields are valid."""
+    try:
+        start = date_cls.fromisoformat(start_date)
+    except (TypeError, ValueError):
+        return f"Error: start_date must be YYYY-MM-DD, got '{start_date}'"
+    if end_date is not None:
+        try:
+            end = date_cls.fromisoformat(end_date)
+        except (TypeError, ValueError):
+            return f"Error: end_date must be YYYY-MM-DD, got '{end_date}'"
+        if end < start:
+            return f"Error: end_date {end_date} is before start_date {start_date}"
+    if kind not in _DISRUPTION_KINDS:
+        return f"Error: kind must be one of {', '.join(_DISRUPTION_KINDS)}"
+    if impact not in _DISRUPTION_IMPACTS:
+        return f"Error: impact must be one of {', '.join(_DISRUPTION_IMPACTS)}"
+    return None
+
+
+def _home_today() -> str:
+    """Today's date in HOME_TZ: disruption dates are local, and the server runs in UTC."""
+    try:
+        tz = ZoneInfo(os.getenv("HOME_TZ", "UTC"))
+    except (ZoneInfoNotFoundError, TypeError):
+        tz = ZoneInfo("UTC")
+    return datetime.now(tz).date().isoformat()
+
+
+def _disruption_row(r) -> dict:
+    return {"id": r[0], "start_date": r[1], "end_date": r[2], "kind": r[3],
+            "impact": r[4], "description": r[5]}
+
+
+_DISRUPTION_COLS = "id, start_date, end_date, kind, impact, description"
+
+
+@mcp.tool()
+def add_disruption(
+    start_date: str,
+    description: str,
+    kind: str = "travel",
+    impact: str = "reduced",
+    end_date: Optional[str] = None,
+) -> str:
+    """Record something that disrupts training over a date range: a flight or trip,
+    illness, injury, a busy work week. Unlike a training event it never affects
+    taper/phase; get_workout_context shows it while active, up to 14 days ahead, and
+    for 3 days after it ends (post-travel HRV/sleep dips).
+    Dates are local YYYY-MM-DD. end_date defaults to start_date (a single day);
+    pass end_date='open' for something ongoing with no known end (e.g. an injury).
+    kind: 'travel' | 'illness' | 'injury' | 'work' | 'other'.
+    impact: 'no_training' (no session possible) | 'reduced' (short/easy only) |
+    'schedule_only' (training is fine, timing or location changes).
+    description: the specifics planning needs, e.g. 'Flight ZRH→PHL dep 10:15,
+    6h westward; early airport start, no run'."""
+    if end_date == "open":
+        end_date = None
+    elif end_date is None:
+        end_date = start_date
+    err = _validate_disruption(start_date, end_date, kind, impact)
+    if err:
+        return err
+    span = start_date if end_date == start_date else f"{start_date} → {end_date or 'open'}"
+    with db() as conn:
+        # A client that retries after a transport error would otherwise add a twin.
+        dup = conn.execute(
+            "SELECT id FROM training_disruptions WHERE start_date=? AND end_date IS ? "
+            "AND kind=? AND impact=? AND description=?",
+            (start_date, end_date, kind, impact, description),
+        ).fetchone()
+        if dup:
+            return f"Disruption #{dup[0]} already exists ({kind}, {impact}) {span}: {description}"
+        cur = conn.execute(
+            "INSERT INTO training_disruptions(start_date, end_date, kind, impact, description, created_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (start_date, end_date, kind, impact, description, utc_now()),
+        )
+    return f"Added disruption #{cur.lastrowid} ({kind}, {impact}) {span}: {description}"
+
+
+@mcp.tool()
+@_clean_output
+def list_disruptions(include_past: bool = False) -> list:
+    """List training disruptions. By default only those still active or upcoming
+    (end_date today or later, or open-ended); include_past=True returns all."""
+    with db() as conn:
+        if include_past:
+            rows = conn.execute(
+                f"SELECT {_DISRUPTION_COLS} FROM training_disruptions ORDER BY start_date, id"
+            ).fetchall()
+        else:
+            today = _home_today()
+            rows = conn.execute(
+                f"SELECT {_DISRUPTION_COLS} FROM training_disruptions "
+                "WHERE end_date IS NULL OR end_date >= ? ORDER BY start_date, id",
+                (today,),
+            ).fetchall()
+    return [_disruption_row(r) for r in rows]
+
+
+@mcp.tool()
+def amend_disruption(
+    disruption_id: int,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    kind: Optional[str] = None,
+    impact: Optional[str] = None,
+    description: Optional[str] = None,
+) -> str:
+    """Change fields of a disruption; omitted fields keep their value.
+    end_date='open' makes it open-ended; set an end_date to close an ongoing one.
+    Moving start_date without an end_date shifts a dated end by the same number of
+    days, so a rescheduled flight or trip keeps its length."""
+    with db() as conn:
+        row = conn.execute(
+            f"SELECT {_DISRUPTION_COLS} FROM training_disruptions WHERE id=?",
+            (disruption_id,),
+        ).fetchone()
+        if not row:
+            return f"Error: no disruption with id {disruption_id}"
+        cur_ = _disruption_row(row)
+        if start_date is not None and end_date is None and cur_["end_date"] is not None:
+            try:
+                shift = date_cls.fromisoformat(start_date) - date_cls.fromisoformat(cur_["start_date"])
+                end_date = (date_cls.fromisoformat(cur_["end_date"]) + shift).isoformat()
+            except ValueError:
+                pass  # bad start_date: reported by validation below
+        new = {
+            "start_date": start_date if start_date is not None else cur_["start_date"],
+            "end_date": (None if end_date == "open" else end_date) if end_date is not None
+                        else cur_["end_date"],
+            "kind": kind if kind is not None else cur_["kind"],
+            "impact": impact if impact is not None else cur_["impact"],
+            "description": description if description is not None else cur_["description"],
+        }
+        err = _validate_disruption(new["start_date"], new["end_date"], new["kind"], new["impact"])
+        if err:
+            return err
+        conn.execute(
+            "UPDATE training_disruptions SET start_date=?, end_date=?, kind=?, impact=?, "
+            "description=? WHERE id=?",
+            (new["start_date"], new["end_date"], new["kind"], new["impact"],
+             new["description"], disruption_id),
+        )
+    return f"Updated disruption #{disruption_id}"
+
+
+@mcp.tool()
+def delete_disruption(disruption_id: int) -> str:
+    """Delete a training disruption by id."""
+    with db() as conn:
+        existing = conn.execute(
+            "SELECT description FROM training_disruptions WHERE id=?", (disruption_id,)
+        ).fetchone()
+        if not existing:
+            return f"No disruption found with id {disruption_id}"
+        conn.execute("DELETE FROM training_disruptions WHERE id=?", (disruption_id,))
+    return f"Deleted disruption #{disruption_id} ({existing[0]})"
+
+
+def _disruptions_context(conn, today_obj) -> dict:
+    """Disruptions relevant to planning on today_obj, split into active (covers today),
+    upcoming (starts within DISRUPTION_LOOKAHEAD_DAYS) and recent (ended within
+    DISRUPTION_AFTERMATH_DAYS), each with day offsets so nobody does date math."""
+    from datetime import timedelta
+    d = today_obj.isoformat()
+    horizon = (today_obj + timedelta(days=DISRUPTION_LOOKAHEAD_DAYS)).isoformat()
+    since = (today_obj - timedelta(days=DISRUPTION_AFTERMATH_DAYS)).isoformat()
+    rows = conn.execute(
+        f"SELECT {_DISRUPTION_COLS} FROM training_disruptions "
+        "WHERE start_date <= ? AND (end_date IS NULL OR end_date >= ?) "
+        "ORDER BY start_date, id",
+        (horizon, since),
+    ).fetchall()
+    out: dict = {"active": [], "upcoming": [], "recent": []}
+    for r in rows:
+        item = _disruption_row(r)
+        start = date_cls.fromisoformat(item["start_date"])
+        end = date_cls.fromisoformat(item["end_date"]) if item["end_date"] else None
+        if start > today_obj:
+            item["days_until"] = (start - today_obj).days
+            out["upcoming"].append(item)
+        elif end is not None and end < today_obj:
+            item["days_since_end"] = (today_obj - end).days
+            out["recent"].append(item)
+        else:
+            item["day_of"] = (today_obj - start).days + 1
+            out["active"].append(item)
+    return out
+
+
 @mcp.tool()
 @_clean_and_prune
 def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict:
@@ -1156,7 +1371,9 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
     strain — load variety across the week, not just how much), decoupling_trend
     (aerobic-base trend across recent runs, independent of same-day HRV/sleep),
     and intensity_distribution (real time-in-zone polarization, flagging
-    grey-zone drift that whole-session avg-HR would miss)."""
+    grey-zone drift that whole-session avg-HR would miss). `disruptions` lists
+    travel/illness/injury/busy periods that are active, upcoming (14 days) or recently
+    ended (3 days) — they shape scheduling, never the training phase."""
     from app.analysis import compute_correlations
     from app.readiness import (
         decoupling_trend_from_db,
@@ -1291,6 +1508,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         garmin_load_focus = garmin_load_focus_from_db(conn, d)
         hrv_method_usual = usual_hrv_method(conn, d)
         load_divergence = load_divergence_from_db(conn, d)
+        disruptions = _disruptions_context(conn, today_obj)
         # Only meaningful while Garmin is still the configured source: after moving to another
         # provider the old garmin rows would otherwise flag "stale" forever.
         from app.importers.garmin import _configured as _garmin_configured
@@ -1519,6 +1737,7 @@ def get_workout_context(date: Optional[str] = None, hrv_window: int = 7) -> dict
         "personalized_insights": insights,
         "recent_activities": recent_activities,
         "recent_soreness": recent_soreness,
+        "disruptions": disruptions,
     }
 
 
@@ -1671,6 +1890,11 @@ planning, and recommendations. The server never fetches weather or sends message
      a bed/wake-time spread score (independent of duration/score; irregular timing
      predicts worse outcomes on its own)
    - `recent_soreness`: soreness/injury logs from the last 3 days
+   - `disruptions`: travel, illness, injury or busy periods logged with `add_disruption`,
+     split into `active` (covers today, `day_of` = 1 on its first day), `upcoming`
+     (starts within 14 days, `days_until`) and `recent` (ended within 3 days,
+     `days_since_end`). `end_date: null` = ongoing (open-ended), not missing. `impact`: `no_training` | `reduced` (short/easy only) |
+     `schedule_only` (timing/location changes, training itself is fine) — see rule 3
    - `training_monotony_strain`: Foster's monotony (mean/SD of trailing-7-day daily
      load) and strain (sum × monotony). `band: "elevated"` means load has been spread
      too evenly across the week — no easy/hard contrast — a distinct overtraining
@@ -1724,6 +1948,17 @@ planning, and recommendations. The server never fetches weather or sends message
       move it to another day rather than drop it.
    2. Never schedule two quality days back to back; a long run near marathon pace
       counts as one.
+   3. Disruptions (`disruptions`) shape the schedule, never the phase: a trip is not a
+      race, so it doesn't start a taper or cut the week's quality work. Today `active`
+      with impact `no_training` → rest (or optional easy movement); `reduced` → a short
+      easy session at most; `schedule_only` → keep the planned session but fit it to the
+      day (time, place, treadmill). For `upcoming` ones, place the week's quality
+      sessions around them — no quality session on a travel day or the day before an
+      early/long travel day — rather than dropping them. For `recent` travel (or
+      travel still `active` on day 2+), expect HRV, resting HR, sleep and illness_risk
+      to read worse for ~1-3 days, more after overnight or long-haul eastward flights:
+      favour easy running then and don't read those dips as illness or overreaching on
+      their own. Mention the disruption in the recommendation's reasoning
    Then consider in order:
    a. form_pct: positive → fine to go hard; below about −30% → favour recovery. If `today.load_source`
       is `self`, this is our own estimate — don't use it to justify going hard or adding load
@@ -1797,7 +2032,8 @@ roughly +5% to +25%.
 | `log_rpe` | 1–10 after a workout; feeds next-day correlation insights |
 | `log_hydration` | fluid intake in ml; queued for push to Garmin Connect on next import |
 | `log_soreness` | body_part + severity 1–10; surfaces in `recent_soreness` for 3 days |
-| `log_note` | anything else — sleep quality, illness, stress events |
+| `log_note` | anything else — sleep quality, stress events (one moment, not a date range) |
+| `add_disruption` | a date range that disrupts training: flights/trips, illness, injury, a busy work week — not a training event (see below) |
 | `amend_log` / `delete_log` | corrections; use get_logs to find the id |
 
 Log things at the time they happen. Past entries can use the `ts` parameter (UTC ISO-8601)
@@ -1823,6 +2059,16 @@ add_training_event('2026-11-15', 'marathon', 'Berlin Marathon', 'sub-4h')
 weeks_away so you can reason about periodization without hard-coded phase rules.
 
 When an event is done: `complete_training_event(id, result='3:52:14')`.
+
+Training events are only for races/targets the athlete trains toward — never log a
+flight or trip as one (it would read as a race: taper, `near_race`). Use disruptions:
+```
+add_disruption('2026-12-18', 'Flight ZRH→PHL dep 10:15; early airport start', kind='travel', impact='no_training')
+add_disruption('2027-01-04', 'Work offsite, hotel gym only', kind='work', impact='schedule_only', end_date='2027-01-08')
+add_disruption('2027-02-01', 'Left knee niggle — no downhills', kind='injury', end_date='open')
+```
+`list_disruptions()` shows active/upcoming ones; `amend_disruption` (e.g. set an
+end_date when an open-ended one clears) and `delete_disruption` fix them.
 
 ---
 

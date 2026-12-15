@@ -185,13 +185,15 @@ All logging tools accept an optional `ts` parameter (UTC ISO-8601) to back-date 
 |---|---|
 | `get_logs(start_date, end_date, type?)` | Raw log entries (meals, caffeine, alcohol, notes) |
 | `get_daily_metrics(start_date, end_date)` | HRV, sleep (incl. sleep-specific respiration, skin temp deviation), training load, hydration, lactate threshold, FTP, recovery time, nutrition totals by date |
-| `get_workout_context(date?)` | Everything needed for workout planning in one call: today's HRV + trend, composite readiness score, training stress balance (TSB/form) and ACWR, personalized HR zones, recovery time, sleep regularity, week volume vs targets, next goal event, yesterday's RPE, recent soreness, recent activities, Garmin's suggested workout, and personalized insights from historical correlations |
+| `get_workout_context(date?)` | Everything needed for workout planning in one call: today's HRV + trend, composite readiness score, training stress balance (TSB/form) and ACWR, personalized HR zones, recovery time, sleep regularity, week volume vs targets, next goal event, yesterday's RPE, recent soreness, active/upcoming/recent disruptions (travel, illness, injury), recent activities, Garmin's suggested workout, and personalized insights from historical correlations |
 | `get_suggested_workout(date?)` | Garmin's raw workout suggestion for a date |
 | `get_correlations(input_metric, output_metric, lag?)` | Pearson/Spearman correlation between any two metrics with a configurable day lag — e.g. `alcohol_units` → `hrv` at lag 1 reveals last night's drinking vs this morning's recovery |
 | `get_training_goals()` | Current weekly training targets |
 | `set_training_goal(metric, value, unit?)` | Set a weekly target (e.g. `weekly_duration_min = 300`) |
 | `add_training_event(date, type, description, goal_description?)` | Add a goal race or event |
 | `list_training_events(status?)` | List upcoming/completed training events |
+| `add_disruption(start_date, description, kind?, impact?, end_date?)` | Log a date range that disrupts training — a flight or trip, illness, injury, a busy week. Shapes scheduling in `get_workout_context`, never the training phase (unlike a race event) |
+| `list_disruptions(include_past?)` / `amend_disruption(id, …)` / `delete_disruption(id)` | View and correct disruptions |
 | `get_source_config()` | See which data source is canonical for each metric |
 | `set_source_preference(metric, source)` | Override source priority for a metric |
 

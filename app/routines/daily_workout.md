@@ -42,7 +42,7 @@ You are generating today's workout recommendation for the athlete. Do not assume
 
 ### 1. Gather data
 - Read the `mainspring://guide` resource and follow its rules (the guide owns the interpretation rules: consistency checks, protecting quality sessions, no back-to-back quality days).
-- `Mainspring:get_workout_context` — today's metrics, readiness, form_pct, HR zones (`hr_zones` + `hr_zones_source`), intensity distribution, the device's own load-focus signal (when present), illness risk, recent activities, next event, and `consistency_checks`.
+- `Mainspring:get_workout_context` — today's metrics, readiness, form_pct, HR zones (`hr_zones` + `hr_zones_source`), intensity distribution, the device's own load-focus signal (when present), illness risk, recent activities, next event, `disruptions` (travel/illness/injury periods: active, upcoming, recently ended), and `consistency_checks`.
 - `Mainspring:get_training_goals` — weekly targets.
 - `Mainspring:list_training_events` — goal race(s), target times, days to race.
 - `Mainspring:get_suggested_workout` — the device vendor's suggested workout for today, if the athlete follows a vendor coaching plan (may be empty).
@@ -60,6 +60,7 @@ You are generating today's workout recommendation for the athlete. Do not assume
 **Rules.** The guide's rules apply and override the defaults here: read `consistency_checks` first, protect quality sessions, never two quality days in a row. Two additions specific to this routine:
 - If the athlete follows a vendor coaching plan and its suggested session fits the guide's rules, prefer it (say so) rather than inventing a different one.
 - Strength goes on easy days, never the day before a quality session.
+- Disruptions (`disruptions` in the context, guide rule 3) change *when* and *how much* you train, never the phase: travel is not a race, so it never triggers a taper. Fit today's session to an `active` one's impact, plan the week's quality sessions around `upcoming` ones, and treat HRV/sleep dips during or just after travel as travel, not as a red flag on their own.
 
 **Then weigh:** red flags (illness_risk red, HRV below −1 SD for several days, RPE 8+ yesterday, active soreness, sleep well short of need; a yellow illness level alone is not one) → readiness and form_pct per the guide → weekly volume (add gradually, roughly 10% per week) → weather (shift timing for storms, ice, extreme heat or active alerts; don't skip unless recovery also argues for rest) → race proximity. A red flag moves a quality session to the next suitable day; it doesn't drop it.
 
@@ -87,7 +88,7 @@ The server renders the email; you do not write any HTML. Call `Mainspring:render
 - `distance_line` (optional): the big line, e.g. "10 km · ~60 min"
 - `targets` (optional): the zone or pace line — take zone bounds from today's `hr_zones` and threshold pace from the context's `lactate_threshold_pace_min_per_km` (or recent tempo efforts); never invent numbers
 - `cue` (optional): one-line execution cue, e.g. a HR ceiling or "walk if HR drifts above it"
-- `why`: 2–4 strings, each `"Label: text"`, in this order — **Phase** (where the athlete is relative to events), **Recovery** (readiness, resting HR vs baseline, sleep), **Quality** or **Week** (quality sessions done/remaining, volume vs target, and why a quality session was or wasn't chosen), and **Weather** only if it drove the call
+- `why`: 2–4 strings, each `"Label: text"`, in this order — **Phase** (where the athlete is relative to events), **Recovery** (readiness, resting HR vs baseline, sleep), **Quality** or **Week** (quality sessions done/remaining, volume vs target, why a quality session was or wasn't chosen, and any travel or other disruption that moved it), and **Weather** only if it drove the call
 - `heads_up` (optional): only things the athlete should discount or double-check — a `consistency_checks` conflict, estimated zones (say so when `hr_zones_source` is not the device's own), an HRV source switch, or missing data
 - `calendar_line` (optional): an existing calendar entry that was left untouched or replaced, or that nothing was pushed to a device
 - `weather_line`: one line starting with a condition emoji (☀️ 🌤️ ☁️ 🌧️ ⛈️ ❄️ 💨 🥵), e.g. `🌤️ 12°C · 💨 15 km/h · 🌧️ 10% · best window 7–9am`; prefix active alerts with ⚠️; if weather was not checked, `🌡️ Weather: not checked`
