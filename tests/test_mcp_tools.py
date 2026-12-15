@@ -494,6 +494,74 @@ def test_get_workout_context():
     assert result["recent_soreness"][0]["severity"] == 6.0
 
 
+# ── training disruptions ─────────────────────────────────────────────────────
+
+def test_add_disruption_validates_and_defaults_to_single_day():
+    from app.mcp_server import add_disruption, list_disruptions
+    assert "Error" in add_disruption("2026-12-18", "x", kind="vacation")
+    assert "Error" in add_disruption("2026-12-18", "x", impact="none")
+    assert "Error" in add_disruption("18/12/2026", "x")
+    assert "Error" in add_disruption("2026-12-18", "x", end_date="2026-12-17")
+
+    add_disruption("2999-12-18", "Flight ZRH→PHL", impact="no_training")
+    add_disruption("2999-12-20", "Knee niggle", kind="injury", end_date="open")
+    rows = list_disruptions()
+    assert [(r["start_date"], r["end_date"], r["kind"], r["impact"]) for r in rows] == [
+        ("2999-12-18", "2999-12-18", "travel", "no_training"),
+        ("2999-12-20", None, "injury", "reduced"),
+    ]
+
+
+def test_list_disruptions_hides_past_unless_asked():
+    from app.mcp_server import add_disruption, list_disruptions
+    add_disruption("2000-01-01", "old trip", end_date="2000-01-03")
+    add_disruption("2000-01-01", "ongoing injury", kind="injury", end_date="open")
+    assert [r["description"] for r in list_disruptions()] == ["ongoing injury"]
+    assert len(list_disruptions(include_past=True)) == 2
+
+
+def test_amend_and_delete_disruption():
+    from app.mcp_server import add_disruption, amend_disruption, delete_disruption, list_disruptions
+    add_disruption("2999-01-01", "injury", kind="injury", end_date="open")
+    did = list_disruptions()[0]["id"]
+    assert "Error" in amend_disruption(did, end_date="2998-12-31")
+    assert "Error" in amend_disruption(999, impact="reduced")
+    assert "Updated" in amend_disruption(did, end_date="2999-01-10", impact="schedule_only")
+    row = list_disruptions()[0]
+    assert (row["end_date"], row["impact"], row["description"]) == ("2999-01-10", "schedule_only", "injury")
+    assert "Updated" in amend_disruption(did, end_date="open")
+    assert list_disruptions()[0]["end_date"] is None
+    assert "Deleted" in delete_disruption(did)
+    assert list_disruptions(include_past=True) == []
+    assert "No disruption" in delete_disruption(did)
+
+
+def test_workout_context_buckets_disruptions_and_ignores_them_as_events():
+    from app.mcp_server import add_disruption, get_workout_context
+    d = "2026-12-15"
+    add_disruption("2026-12-10", "returned from trip", end_date="2026-12-12")  # recent (3 days)
+    add_disruption("2026-12-01", "too old", end_date="2026-12-11")             # 4 days ago: out
+    add_disruption("2026-12-14", "work crunch", kind="work", impact="schedule_only",
+                   end_date="2026-12-16")                                      # active, day 2
+    add_disruption("2026-12-18", "Flight ZRH→PHL", impact="no_training")       # upcoming
+    add_disruption("2026-12-30", "too far ahead")                              # 15 days: out
+    ctx = get_workout_context(date=d)
+    dis = ctx["disruptions"]
+    assert [(x["description"], x["day_of"]) for x in dis["active"]] == [("work crunch", 2)]
+    assert [(x["description"], x["days_until"]) for x in dis["upcoming"]] == [("Flight ZRH→PHL", 3)]
+    assert [(x["description"], x["days_since_end"]) for x in dis["recent"]] == [("returned from trip", 3)]
+    # a trip is never the next goal event
+    assert ctx.get("next_event") is None
+
+
+def test_add_training_event_rejects_unknown_types():
+    from app.mcp_server import add_training_event
+    out = add_training_event("2026-12-18", "travel", "Flight")
+    assert "Error" in out and "add_disruption" in out
+    assert "Error" in add_training_event("not-a-date", "marathon", "Berlin")
+    assert "Added" in add_training_event("2027-09-26", "marathon", "Berlin")
+
+
 def test_log_energy_validates_and_stores_ordinal_level():
     from app.mcp_server import log_energy
     assert "Error" in log_energy(0)

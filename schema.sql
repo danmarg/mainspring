@@ -303,6 +303,23 @@ CREATE TABLE IF NOT EXISTS training_events (
   created_at       TEXT NOT NULL
 );
 
+-- date ranges that disrupt training (travel, illness, injury, busy work weeks).
+-- Kept apart from training_events so a flight never reads as a race (taper,
+-- near_race) and so planning sees them ahead of time and for a few days after.
+-- Dates are local health dates; end_date NULL = open-ended (still ongoing).
+CREATE TABLE IF NOT EXISTS training_disruptions (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  start_date  TEXT NOT NULL,
+  end_date    TEXT,
+  kind        TEXT NOT NULL,  -- travel | illness | injury | work | other
+  impact      TEXT NOT NULL,  -- no_training | reduced | schedule_only
+  description TEXT NOT NULL,
+  created_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_training_disruptions_start
+  ON training_disruptions(start_date);
+
 -- diagnostic record of every MCP tool call: when transport-level flakiness
 -- causes a client to perceive an error and retry a non-idempotent write (see
 -- the manual_logs duplicate-write investigation), this is the durable trail

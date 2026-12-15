@@ -96,6 +96,8 @@ get_daily_metrics(start_date, end_date)
 get_suggested_workout(date?)
 render_daily_email(date, session_type, headline?, ...)  # renders {subject, html, text} for the routine; date required
 get_workout_context(date?)                         # includes hr_zones_source + consistency_checks
+add_disruption(start_date, description, kind?, impact?, end_date?)  # travel/illness/injury date ranges; never a race
+list_disruptions(include_past?) / amend_disruption(id, ...) / delete_disruption(id)
 claim_daily_recommendation(date?, kind?)           # atomic 2-hour lease per (date, kind); returns an owner token
 complete_daily_recommendation(token, date?, kind?)  # mark sent; the claim then never expires
 release_daily_recommendation(token, date?, kind?)   # owner-only undo if the run failed before sending
