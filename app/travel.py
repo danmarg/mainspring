@@ -227,8 +227,9 @@ def _in_flight_note(depart: datetime, arrive: datetime, dest_tz: ZoneInfo, habit
         start, length = (habitual["bed_h"] - 3) % 24, (habitual["wake_h"] - habitual["bed_h"]) % 24 + 4
         body_night = (body_h - start) % 24 <= length
     if best and body_night and best[1] - best[0] >= timedelta(hours=2):
-        lo, hi = (t.astimezone(dest_tz) for t in best)
-        return (f"On the plane: sleep {lo:%H:%M}–{hi:%H:%M} destination time "
+        # rounded to the quarter hour like every other time in the plan
+        lo, hi = (_fmt(t.astimezone(dest_tz).hour + t.astimezone(dest_tz).minute / 60) for t in best)
+        return (f"On the plane: sleep {lo}–{hi} destination time "
                 "(eye mask, earplugs; skip caffeine and alcohol before it).")
     if arrive - depart >= timedelta(hours=4):
         return ("On the plane: stay awake as much as you can (naps of 30 min or less), "
