@@ -221,7 +221,8 @@ def _in_flight_note(depart: datetime, arrive: datetime, dest_tz: ZoneInfo, habit
     body_night = False
     if best:
         mid = best[0] + (best[1] - best[0]) / 2
-        body_h = (mid.astimezone(timezone.utc).hour + mid.minute / 60 + body_offset_h) % 24
+        u = mid.astimezone(timezone.utc)
+        body_h = (u.hour + u.minute / 60 + body_offset_h) % 24
         # within the usual night, widened by 3h before bed and 1h after wake
         start, length = (habitual["bed_h"] - 3) % 24, (habitual["wake_h"] - habitual["bed_h"]) % 24 + 4
         body_night = (body_h - start) % 24 <= length
@@ -260,6 +261,10 @@ def plan_trip(flight: dict, habitual: dict, start_offset_h: float | None = None)
     arr_h = arr_naive.hour + arr_naive.minute / 60
     bed_h, wake_h = habitual["bed_h"], habitual["wake_h"]
     cbt_h = wake_h - CBTMIN_BEFORE_WAKE_H   # on the clock the body is entrained to
+    # A departure before the usual wake time (a 01:30 red-eye) belongs to the evening
+    # before: that's the last day spent at the origin, so it's the travel day.
+    travel_date = dep_date - timedelta(days=1) if dep_h < wake_h else dep_date
+    dep_h_travel = dep_h + 24 * (dep_date - travel_date).days
 
     # Pre-flight sleep shift, capped by the shift itself and (when going later) by having
     # to be up in time for the flight.
@@ -267,21 +272,23 @@ def plan_trip(flight: dict, habitual: dict, start_offset_h: float | None = None)
     # its days would overlap that trip's plan, and the body isn't settled anyway.
     pre_total = min(PREFLIGHT_DAYS * PREFLIGHT_RATE_H, abs(shift)) if start_offset_h is None else 0.0
     if sign < 0:
-        pre_total = max(0.0, min(pre_total, dep_h - DEPARTURE_BUFFER_H - wake_h))
+        pre_total = max(0.0, min(pre_total, dep_h_travel - DEPARTURE_BUFFER_H - wake_h))
     if pre_total < 0.5:
         pre_total = 0.0
     n_pre = math.ceil(pre_total / PREFLIGHT_RATE_H - 1e-9) if pre_total else 0
     pre_cum = [min((k + 1) * PREFLIGHT_RATE_H, pre_total) for k in range(n_pre)]  # per night
-    plan_start = dep_date - timedelta(days=n_pre)
+    plan_start = travel_date - timedelta(days=n_pre)
 
     days = []
     d = plan_start
     adapted = None
     while len(days) < MAX_PLAN_DAYS:
-        if d < dep_date:
+        if d < travel_date:
             phase, tz = "pre_flight", o
-        elif d == dep_date:
-            phase, tz = "travel", (dz if arr_date <= dep_date else o)
+        elif d == travel_date:
+            phase, tz = "travel", (dz if arr_date <= travel_date else o)
+        elif d < arr_date:
+            phase, tz = "in_flight", dz     # a whole date in the air (long-haul, dateline)
         elif d == arr_date:
             phase, tz = "arrival", dz
         else:
@@ -306,15 +313,15 @@ def plan_trip(flight: dict, habitual: dict, start_offset_h: float | None = None)
         elif phase == "travel":
             wake = wake_h - sign * pre_total if tz is o else None
             bed = bed_h if tz is dz else None
-        elif phase == "arrival":
-            wake, bed = None, bed_h
+        elif phase in ("arrival", "in_flight"):
+            wake, bed = None, (bed_h if phase == "arrival" else None)
         else:
             wake, bed = wake_h, bed_h
         # Waking interval to clip advice to: from wake (or landing) to bed (or take-off).
         lo = wake if wake is not None else (arr_h if phase == "arrival" else 6.0)
         if phase == "travel" and tz is dz:
             lo = arr_h if arr_date == d else lo
-        hi = bed if bed is not None else (dep_h if phase == "travel" else 23.0)
+        hi = bed if bed is not None else (dep_h_travel if phase == "travel" else 23.0)
         if hi <= lo:
             hi += 24
         awake = (lo, hi)
@@ -325,6 +332,8 @@ def plan_trip(flight: dict, habitual: dict, start_offset_h: float | None = None)
             seek, avoid = (cbt - LIGHT_WINDOW_H, cbt), (cbt, cbt + LIGHT_WINDOW_H)
             train = (cbt - 9.5, cbt - 6.5)
         train_awake = (awake[0] + 0.5, awake[1] - (TRAIN_BEFORE_BED_H if bed is not None else 0.5))
+        if phase == "in_flight":
+            notes.append("In the air today: follow the in-flight sleep advice from the travel day.")
         if phase == "travel":
             note = _in_flight_note(dep, arr, dz, habitual, body)
             if note:
@@ -339,10 +348,10 @@ def plan_trip(flight: dict, habitual: dict, start_offset_h: float | None = None)
             "body_clock_offset_h": round(_wrap(body - local), 1),
             "target_wake": _fmt(wake),
             "target_bed": _fmt(bed),
-            "seek_light": _span(_clip(seek, awake)),
-            "avoid_light": _span(_clip(avoid, awake)),
+            "seek_light": None if phase == "in_flight" else _span(_clip(seek, awake)),
+            "avoid_light": None if phase == "in_flight" else _span(_clip(avoid, awake)),
             "caffeine_cutoff": _fmt(bed - CAFFEINE_CUTOFF_H) if bed is not None else None,
-            "train_window": _span(_clip(train, train_awake, min_h=1.0)),
+            "train_window": None if phase == "in_flight" else _span(_clip(train, train_awake, min_h=1.0)),
             "notes": notes,
             "_body": body,
         })

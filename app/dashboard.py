@@ -1489,6 +1489,9 @@ def overview(request: Request,
         "next_event": next_event,
         "disruptions": disruptions,
         "jet_lag": jet_lag,
+        # tonight is spent on a plane: no bedtime to aim for
+        "overnight_flight": bool(jet_lag and jet_lag["today"]["phase"] == "travel"
+                                 and jet_lag["today"]["target_bed"] is None),
         "today_calories": today_calories,
         "today_protein": today_macros.get("protein_g"),
         "today_carbs": today_macros.get("carbs_g"),

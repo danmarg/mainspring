@@ -98,6 +98,30 @@ def test_big_eastward_shift_is_antidromic():
     assert not plan["antidromic"] and plan["shift_h"] == -8
 
 
+def test_red_eye_after_midnight_belongs_to_the_evening_before():
+    f = {"disruption_id": 4, "description": "JFK→NRT", "origin_tz": "America/New_York",
+         "dest_tz": "Asia/Tokyo", "depart": "2027-01-10T01:30", "arrive": "2027-01-11T05:30"}
+    days = _days(plan_trip(f, HAB))
+    travel = days["2027-01-09"]
+    assert travel["phase"] == "travel" and travel["tz"] == "America/New_York"
+    assert travel["target_bed"] is None
+    # nothing advised after the 01:30 take-off
+    for key in ("seek_light", "avoid_light", "train_window"):
+        if travel[key]:
+            end = travel[key].split("–")[1]
+            assert end <= "23:59" and not ("00:00" < end < "07:00" and end > "01:30"), (key, travel[key])
+    assert days["2027-01-10"]["phase"] == "in_flight"
+    assert days["2027-01-11"]["phase"] == "arrival"
+
+
+def test_date_spent_in_the_air_gets_no_targets():
+    f = {"disruption_id": 5, "description": "LAX→BNE", "origin_tz": "America/Los_Angeles",
+         "dest_tz": "Australia/Brisbane", "depart": "2027-01-10T22:00", "arrive": "2027-01-12T06:00"}
+    day = _days(plan_trip(f, HAB))["2027-01-11"]
+    assert day["phase"] == "in_flight"
+    assert (day["target_wake"], day["target_bed"], day["seek_light"], day["train_window"]) == (None,) * 4
+
+
 def test_validate_flight():
     ok = ("Europe/Zurich", "America/New_York", "2026-12-18T10:15", "2026-12-18T13:20")
     assert validate_flight(*ok) is None
@@ -190,6 +214,10 @@ def test_amend_flight_time_and_clear():
     assert "Updated" in out and "Jet lag plan" in out
     assert list_disruptions(include_past=True)[0]["flight"]["depart"] == "2026-12-18T12:15"
     assert "not after" in amend_disruption(did, arrive="2026-12-18T05:00")
+    # rebooked onto an overnight: the end date follows the arrival
+    amend_disruption(did, depart="2026-12-18T18:00", arrive="2026-12-19T08:00",
+                     origin_tz="America/New_York", dest_tz="Europe/Zurich")
+    assert list_disruptions(include_past=True)[0]["end_date"] == "2026-12-19"
     assert "Updated" in amend_disruption(did, clear_flight=True)
     assert "flight" not in list_disruptions(include_past=True)[0]
 
@@ -274,6 +302,8 @@ def test_dashboard_shows_travel_line_and_jet_lag_card(monkeypatch):
          depart=f"{dep}T10:15", arrive=f"{dep}T13:20")
     _add(start_date=(today + timedelta(days=5)).isoformat(), description="Work offsite",
          kind="work", impact="schedule_only")
+    # the live bedtime script only renders with a wake time
+    _seed_nights(today, 7, 7.0, 480)
     app = FastAPI()
     app.include_router(router)
     r = TestClient(app, headers={"Authorization": "Bearer pw"}).get("/dashboard")
@@ -281,3 +311,4 @@ def test_dashboard_shows_travel_line_and_jet_lag_card(monkeypatch):
     assert "Flight to Philly" in r.text and "no training" in r.text
     assert "Work offsite" in r.text and "5 days away" in r.text
     assert 'id="jet-lag-card"' in r.text and "Seek bright light" in r.text
+    assert "var overnightFlight = false;" in r.text

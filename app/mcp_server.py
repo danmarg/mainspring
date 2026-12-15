@@ -1348,6 +1348,10 @@ def amend_disruption(
         err = _travel.validate_flight(f["origin_tz"], f["dest_tz"], f["depart"], f["arrive"])
         if err:
             return err
+        # A rebooked arrival moves an end date that was tracking the old arrival date.
+        if (arrive is not None and end_date is None and old_f.get("arrive")
+                and cur_["end_date"] == old_f["arrive"][:10]):
+            new["end_date"] = max(new["start_date"], arrive[:10])
         if f["origin_tz"] is not None and new["kind"] != "travel":
             return "Error: flight details only go on kind='travel'"
         conn.execute(

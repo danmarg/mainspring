@@ -268,6 +268,7 @@
   var sleepTargetMin = {{ sleep_target_min | tojson }};
   var typicalSleep = {{ typical_sleep | tojson }};  // {typical_min, typical_low_min, typical_high_min} or null
   var sleepNeed = {{ sleep_need | tojson }};        // Garmin's {tonight_min, baseline_min}, or null without Garmin
+  var overnightFlight = {{ overnight_flight | tojson }};  // tonight is spent on a plane
 
   function fmtDuration(hoursFloat) {
     var totalMin = Math.round(hoursFloat * 60);
@@ -361,7 +362,9 @@
         fmtDuration(sleepTargetMin / 60) + ' target.';
     }
     // Garmin's estimate is context, not the goal: the bedtime above stays on your own target.
-    if (sleepNeed) {
+    if (overnightFlight) {
+      bedtimeText = 'Overnight flight tonight — sleep on the plane as the jet lag card says.';
+    } else if (sleepNeed) {
       bedtimeText += ' Garmin estimates tonight\'s need at ' + fmtDuration(sleepNeed.tonight_min / 60) +
         (sleepNeed.baseline_min != null && sleepNeed.baseline_min !== sleepNeed.tonight_min
           ? ' (baseline ' + fmtDuration(sleepNeed.baseline_min / 60) + ')' : '') + '.';
