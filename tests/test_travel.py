@@ -85,6 +85,10 @@ def test_in_flight_sleep_times_are_rounded_to_quarter_hours():
     hab = {"bed_h": 0.5, "wake_h": 7.62, "source": "sleep_history"}   # wake 07:37
     note = next(n for n in _days(plan_trip(PHL_ZRH, hab))["2026-12-27"]["notes"] if "sleep" in n)
     assert "00:45–07:30 destination time" in note
+    # a departure at 00:35 destination time doesn't round back to 00:30, before take-off
+    f = dict(PHL_ZRH, depart="2026-12-27T18:35", arrive="2026-12-28T07:10")
+    note = next(n for n in _days(plan_trip(f, hab))["2026-12-27"]["notes"] if "sleep" in n)
+    assert "00:45–07:00 destination time" in note
 
 
 def test_small_shift_needs_no_plan():
