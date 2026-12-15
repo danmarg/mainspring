@@ -1229,8 +1229,10 @@ def add_disruption(
     kind: 'travel' | 'illness' | 'injury' | 'work' | 'other'.
     impact: 'no_training' (no session possible) | 'reduced' (short/easy only) |
     'schedule_only' (training is fine, timing or location changes).
-    description: the specifics planning needs, e.g. 'Flight ZRH→PHL; early airport
-    start, no run'.
+    description: facts about the disruption itself, e.g. 'Flight AA93 ZRH→PHL; early
+    airport start'. Not a training plan ("Thu easy, Sun long run"): sessions are
+    decided fresh each day from the context, impact and jet lag plan, and a plan
+    written here goes stale and contradicts them.
     Flights (kind='travel'): also pass origin_tz and dest_tz (IANA names, e.g.
     'Europe/Zurich', 'America/New_York'), depart (local time at the origin) and arrive
     (local time at the destination), both 'YYYY-MM-DDTHH:MM'. One entry per flight leg
@@ -2130,7 +2132,9 @@ weeks_away so you can reason about periodization without hard-coded phase rules.
 When an event is done: `complete_training_event(id, result='3:52:14')`.
 
 Training events are only for races/targets the athlete trains toward — never log a
-flight or trip as one (it would read as a race: taper, `near_race`). Use disruptions:
+flight or trip as one (it would read as a race: taper, `near_race`). Use disruptions,
+and keep their descriptions to facts (what, when, constraints), never a day-by-day
+training plan — that's decided each morning:
 ```
 add_disruption('2026-12-18', 'Flight ZRH→PHL; early airport start', kind='travel', impact='no_training',
                origin_tz='Europe/Zurich', dest_tz='America/New_York',
