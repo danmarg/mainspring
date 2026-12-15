@@ -314,7 +314,14 @@ CREATE TABLE IF NOT EXISTS training_disruptions (
   kind        TEXT NOT NULL,  -- travel | illness | injury | work | other
   impact      TEXT NOT NULL,  -- no_training | reduced | schedule_only
   description TEXT NOT NULL,
-  created_at  TEXT NOT NULL
+  created_at  TEXT NOT NULL,
+  -- flight details (travel only, all four or none): IANA zones, and naive local
+  -- 'YYYY-MM-DDTHH:MM' times, departure in origin_tz and arrival in dest_tz.
+  -- They drive the jet lag plan (app/travel.py).
+  origin_tz    TEXT,
+  dest_tz      TEXT,
+  depart_local TEXT,
+  arrive_local TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_training_disruptions_start

@@ -64,6 +64,7 @@ health-data-service/
 - Activity dedup matches across `garmin_activities` / `fitbit_activities` by `(date, type, start_time ±15 min)`.
 - `manual_logs` is the write target for all MCP logging tools (meal, caffeine, alcohol, note).
 - **`activity_hr_zones(activity_id, zone, seconds, low_bpm)`** — per-activity HR time-in-zone (plus Garmin's zone lower bound, so time can be re-split into the LTHR-anchored three-zone model in `three_zone_seconds`), fetched from Garmin alongside aerobic decoupling for qualifying runs (`_fetch_and_store_hr_zones` in `app/importers/garmin.py`, same pattern as `_fetch_and_store_decoupling`). Exists specifically so intensity-distribution/polarization analysis can classify a session by *where time was actually spent*, not by whole-session avg HR — the latter drags interval workouts' recovery jogs into the "moderate" bucket and hides the grey-zone drift the metric exists to catch.
+- **`training_disruptions`** — date ranges that disrupt training (travel, illness, injury, work), kept apart from `training_events` so a trip never reads as a race. Travel rows can carry flight details (`origin_tz`, `dest_tz`, local `depart_local`/`arrive_local`) that drive the **jet lag plan** in `app/travel.py`: a rule-based body-clock model (re-entrainment rates, light/exercise phase response, chained trips), computed read-time and shown in `get_workout_context`, the daily email and the dashboard. It estimates; it doesn't measure the body clock.
 - Three running-specific coaching signals — **training monotony/strain** (Foster), **aerobic decoupling trend**, and **intensity distribution/polarization** — are computed read-time in `app/readiness.py` (not persisted columns) and surfaced through `get_workout_context` in `app/mcp_server.py`, which also carries the coaching interpretation guidance (when to favor easy/hard/rest) in its embedded `mainspring://guide` resource. See that guide for the current interpretation bands rather than duplicating them here — they're the source of truth Claude actually reads at plan time.
 
 ## Auth
@@ -96,8 +97,9 @@ get_daily_metrics(start_date, end_date)
 get_suggested_workout(date?)
 render_daily_email(date, session_type, headline?, ...)  # renders {subject, html, text} for the routine; date required
 get_workout_context(date?)                         # includes hr_zones_source + consistency_checks
-add_disruption(start_date, description, kind?, impact?, end_date?)  # travel/illness/injury date ranges; never a race
+add_disruption(start_date, description, kind?, impact?, end_date?, origin_tz?, dest_tz?, depart?, arrive?)  # travel/illness/injury date ranges; never a race
 list_disruptions(include_past?) / amend_disruption(id, ...) / delete_disruption(id)
+get_jet_lag_plan(disruption_id?)                   # day-by-day plan for flights with flight details (app/travel.py)
 claim_daily_recommendation(date?, kind?)           # atomic 2-hour lease per (date, kind); returns an owner token
 complete_daily_recommendation(token, date?, kind?)  # mark sent; the claim then never expires
 release_daily_recommendation(token, date?, kind?)   # owner-only undo if the run failed before sending

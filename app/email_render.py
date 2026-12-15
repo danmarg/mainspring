@@ -180,6 +180,36 @@ def readiness_squares(scores: list[int | None]) -> str:
 
 # ── why bullets ──────────────────────────────────────────────────────────────
 
+def jet_lag_lines(ctx: dict) -> tuple[str, list[str]] | None:
+    """(title, lines) for today's jet lag plan entry, or None. Data-derived, so the server
+    renders it rather than the routine."""
+    jl = (ctx.get("jet_lag") or {}).get("today")
+    if not jl:
+        return None
+    day = jl["today"]
+    way = "east" if jl["shift_h"] > 0 else "west"
+    title = (f"Jet lag — day {day['day']} of {day['of_days']} "
+             f"({abs(jl['shift_h']):g}h {way}, clock times in {day['tz']})")
+    lines = []
+    if day.get("seek_light"):
+        lines.append(f"☀️ Seek bright light {day['seek_light']}")
+    if day.get("avoid_light"):
+        lines.append(f"🕶️ Avoid bright light {day['avoid_light']}")
+    if day.get("train_window"):
+        lines.append(f"🏃 Train {day['train_window']} to help your body clock shift")
+    if day.get("caffeine_cutoff"):
+        lines.append(f"☕ No caffeine after {day['caffeine_cutoff']}")
+    sleep = []
+    if day.get("target_bed"):
+        sleep.append(f"bed ~{day['target_bed']}")
+    if day.get("target_wake"):
+        sleep.append(f"up ~{day['target_wake']}")
+    if sleep:
+        lines.append("🛏️ " + ", ".join(sleep).capitalize())
+    lines += list(day.get("notes") or [])
+    return title, lines
+
+
 def _split_label(item: str) -> tuple[str, str]:
     label, sep, rest = item.partition(": ")
     if sep and len(label) <= 24:
@@ -214,6 +244,7 @@ def render_daily_email(
     emoji, accent = SESSION_TYPES[session_type]
     why = [w for w in (why or []) if w and w.strip()]
     heads_up = [h for h in (heads_up or []) if h and h.strip()]
+    jet_lag = jet_lag_lines(ctx)
     pills = _pills(ctx)
     week = _week_line(ctx, trend_squares)
 
@@ -250,6 +281,10 @@ def render_daily_email(
             for e, label, text in _why_items(why)
         )
         h.append(f'<p style="margin:12px 0 4px"><b>Why</b></p><ul style="margin:0 0 8px">{items}</ul>')
+    if jet_lag:
+        items = "".join(f"<li>{_esc(x)}</li>" for x in jet_lag[1])
+        h.append(f'<p style="margin:12px 0 4px"><b>🌍 {_esc(jet_lag[0])}</b></p>'
+                 f'<ul style="margin:0 0 8px">{items}</ul>')
     if heads_up:
         items = "".join(f"<li>{_esc(x)}</li>" for x in heads_up)
         h.append(
@@ -280,6 +315,8 @@ def render_daily_email(
     if why:
         t += ["", "Why"]
         t += [f"- {e} {label}: {text}" if label else f"- {text}" for e, label, text in _why_items(why)]
+    if jet_lag:
+        t += ["", f"🌍 {jet_lag[0]}"] + [f"- {x}" for x in jet_lag[1]]
     if heads_up:
         t += ["", "⚠️ Heads-up"] + [f"- {x}" for x in heads_up]
     if calendar_line:

@@ -60,6 +60,7 @@ You are generating today's workout recommendation for the athlete. Do not assume
 **Rules.** The guide's rules apply and override the defaults here: read `consistency_checks` first, protect quality sessions, never two quality days in a row. Two additions specific to this routine:
 - If the athlete follows a vendor coaching plan and its suggested session fits the guide's rules, prefer it (say so) rather than inventing a different one.
 - Strength goes on easy days, never the day before a quality session.
+- Jet lag (`jet_lag.today`, guide rule 3): schedule the session inside `train_window` and put the time in `cue` (e.g. "Run between 14:00 and 16:00 local — afternoon exercise helps shift your body clock"); don't repeat the light/caffeine advice, the email already carries it.
 - Disruptions (`disruptions` in the context, guide rule 3) change *when* and *how much* you train, never the phase: travel is not a race, so it never triggers a taper. Fit today's session to an `active` one's impact, plan the week's quality sessions around `upcoming` ones, and treat HRV/sleep dips during or just after travel as travel, not as a red flag on their own.
 
 **Then weigh:** red flags (illness_risk red, HRV below −1 SD for several days, RPE 8+ yesterday, active soreness, sleep well short of need; a yellow illness level alone is not one) → readiness and form_pct per the guide → weekly volume (add gradually, roughly 10% per week) → weather (shift timing for storms, ice, extreme heat or active alerts; don't skip unless recovery also argues for rest) → race proximity. A red flag moves a quality session to the next suitable day; it doesn't drop it.
@@ -93,7 +94,7 @@ The server renders the email; you do not write any HTML. Call `Mainspring:render
 - `calendar_line` (optional): an existing calendar entry that was left untouched or replaced, or that nothing was pushed to a device
 - `weather_line`: one line starting with a condition emoji (☀️ 🌤️ ☁️ 🌧️ ⛈️ ❄️ 💨 🥵), e.g. `🌤️ 12°C · 💨 15 km/h · 🌧️ 10% · best window 7–9am`; prefix active alerts with ⚠️; if weather was not checked, `🌡️ Weather: not checked`
 
-The server fills in readiness, sleep, HRV, illness risk, the week's volume bar and the 7-day readiness trend from its own data, and owns all markup, colors and text contrast. Do not pass or invent any of those.
+The server fills in readiness, sleep, HRV, illness risk, the week's volume bar, the 7-day readiness trend and today's jet lag plan (light, caffeine, sleep and training-time advice when a flight plan is active) from its own data, and owns all markup, colors and text contrast. Do not pass or invent any of those.
 
 If it returns `{"error": ...}`, call `Mainspring:release_daily_recommendation(token=<token>, date=<same date>)` and exit — do not send a hand-built email.
 

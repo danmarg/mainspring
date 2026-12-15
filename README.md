@@ -194,6 +194,7 @@ All logging tools accept an optional `ts` parameter (UTC ISO-8601) to back-date 
 | `list_training_events(status?)` | List upcoming/completed training events |
 | `add_disruption(start_date, description, kind?, impact?, end_date?)` | Log a date range that disrupts training — a flight or trip, illness, injury, a busy week. Shapes scheduling in `get_workout_context`, never the training phase (unlike a race event) |
 | `list_disruptions(include_past?)` / `amend_disruption(id, …)` / `delete_disruption(id)` | View and correct disruptions |
+| `get_jet_lag_plan(disruption_id?)` | Day-by-day jet lag plan for flights logged with flight details (`origin_tz`, `dest_tz`, local `depart`/`arrive`): sleep times, when to seek/avoid light, caffeine cutoff and the training window that helps shift the body clock. Also shown in the workout context, the daily email and the dashboard |
 | `get_source_config()` | See which data source is canonical for each metric |
 | `set_source_preference(metric, source)` | Override source priority for a metric |
 

@@ -69,6 +69,42 @@
 </div>
 {% endif %}
 
+{# ── Travel and other disruptions (active + next 14 days) ─────────────────── #}
+{% set kind_icon = {'travel': '✈️', 'illness': '🤒', 'injury': '🩹', 'work': '💼', 'other': '📌'} %}
+{% for d in disruptions %}
+<div class="behavior-summary">
+  {{ kind_icon.get(d.kind, '📌') }} <span>{{ d.description }}</span> —
+  {% if d.days_until is defined %}
+    {{ d.start_date }} ({{ d.days_until }} day{{ 's' if d.days_until != 1 }} away)
+  {% else %}
+    now{% if d.end_date and d.end_date != d.start_date %}, until {{ d.end_date }}{% elif not d.end_date %}, ongoing{% endif %}
+  {% endif %}
+  · {{ d.impact | replace('_', ' ') }}
+</div>
+{% endfor %}
+
+{# ── Jet lag plan for today ───────────────────────────────────────────────── #}
+{% if jet_lag %}
+{% set jd = jet_lag.today %}
+<div class="chart-block" id="jet-lag-card">
+  <h3>Jet lag <span style="color:var(--text-muted);font-size:0.72rem">
+    · day {{ jd.day }} of {{ jd.of_days }}
+    · {{ '%g' | format(jet_lag.shift_h | abs) }}h {{ 'east' if jet_lag.shift_h > 0 else 'west' }}
+    {% if jet_lag.expected_adapted_date %}· adjusted by ~{{ jet_lag.expected_adapted_date }}{% endif %}
+    · times in {{ jd.tz }}</span></h3>
+  <p style="margin:0.35rem 0 0;font-size:0.95rem">
+    {% if jd.body_clock_offset_h %}Your body clock is about {{ '%g' | format(jd.body_clock_offset_h | abs) }}h
+      {{ 'ahead of' if jd.body_clock_offset_h > 0 else 'behind' }} local time.{% endif %}
+    {% if jd.seek_light %}☀️ Seek bright light {{ jd.seek_light }}.{% endif %}
+    {% if jd.avoid_light %}🕶️ Avoid bright light {{ jd.avoid_light }}.{% endif %}
+    {% if jd.train_window %}🏃 Train {{ jd.train_window }} to help your body clock shift.{% endif %}
+    {% if jd.caffeine_cutoff %}☕ No caffeine after {{ jd.caffeine_cutoff }}.{% endif %}
+    {% if jd.target_wake %}⏰ Up ~{{ jd.target_wake }} (bedtime below).{% endif %}
+  </p>
+  {% for n in jd.notes %}<p style="margin:0.25rem 0 0;font-size:0.85rem;color:var(--text-muted)">{{ n }}</p>{% endfor %}
+</div>
+{% endif %}
+
 {# ── Live status ──────────────────────────────────────────────────────────── #}
 {% if energy_spec != '{}' %}
 <div class="chart-block" id="live-status-card">
@@ -232,6 +268,7 @@
   var sleepTargetMin = {{ sleep_target_min | tojson }};
   var typicalSleep = {{ typical_sleep | tojson }};  // {typical_min, typical_low_min, typical_high_min} or null
   var sleepNeed = {{ sleep_need | tojson }};        // Garmin's {tonight_min, baseline_min}, or null without Garmin
+  var overnightFlight = {{ overnight_flight | tojson }};  // tonight is spent on a plane
 
   function fmtDuration(hoursFloat) {
     var totalMin = Math.round(hoursFloat * 60);
@@ -325,7 +362,9 @@
         fmtDuration(sleepTargetMin / 60) + ' target.';
     }
     // Garmin's estimate is context, not the goal: the bedtime above stays on your own target.
-    if (sleepNeed) {
+    if (overnightFlight) {
+      bedtimeText = 'Overnight flight tonight — sleep on the plane as the jet lag card says.';
+    } else if (sleepNeed) {
       bedtimeText += ' Garmin estimates tonight\'s need at ' + fmtDuration(sleepNeed.tonight_min / 60) +
         (sleepNeed.baseline_min != null && sleepNeed.baseline_min !== sleepNeed.tonight_min
           ? ' (baseline ' + fmtDuration(sleepNeed.baseline_min / 60) + ')' : '') + '.';
