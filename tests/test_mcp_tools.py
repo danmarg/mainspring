@@ -536,6 +536,48 @@ def test_amend_and_delete_disruption():
     assert "No disruption" in delete_disruption(did)
 
 
+def test_amend_disruption_start_shifts_dated_end():
+    from app.mcp_server import add_disruption, amend_disruption, list_disruptions
+    add_disruption("2999-12-18", "flight")
+    add_disruption("2999-12-20", "trip", end_date="2999-12-23")
+    add_disruption("2999-12-21", "injury", kind="injury", end_date="open")
+    ids = {r["description"]: r["id"] for r in list_disruptions()}
+    assert "Updated" in amend_disruption(ids["flight"], start_date="2999-12-19")
+    assert "Updated" in amend_disruption(ids["trip"], start_date="2999-12-18")
+    assert "Updated" in amend_disruption(ids["injury"], start_date="2999-12-25")
+    got = {r["description"]: (r["start_date"], r["end_date"]) for r in list_disruptions()}
+    assert got == {"flight": ("2999-12-19", "2999-12-19"),
+                   "trip": ("2999-12-18", "2999-12-21"),
+                   "injury": ("2999-12-25", None)}
+    # an explicit end_date still wins
+    assert "Updated" in amend_disruption(ids["flight"], start_date="2999-12-20", end_date="2999-12-22")
+    assert [r for r in list_disruptions() if r["id"] == ids["flight"]][0]["end_date"] == "2999-12-22"
+
+
+def test_add_disruption_is_idempotent_on_retry():
+    from app.mcp_server import add_disruption, list_disruptions
+    first = add_disruption("2999-12-18", "flight", impact="no_training")
+    again = add_disruption("2999-12-18", "flight", impact="no_training")
+    assert "Added" in first and "already exists" in again
+    assert len(list_disruptions()) == 1
+
+
+def test_list_disruptions_uses_home_tz_today(monkeypatch):
+    import app.mcp_server as m
+    from datetime import datetime as real_dt, timezone as tz_
+    # 01:00 UTC on Dec 19 is still Dec 18 in Philadelphia
+    class FakeDT(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return real_dt(2026, 12, 19, 1, 0, tzinfo=tz_.utc).astimezone(tz)
+    monkeypatch.setattr(m, "datetime", FakeDT)
+    monkeypatch.setenv("HOME_TZ", "America/New_York")
+    m.add_disruption("2026-12-18", "flight")
+    assert [r["description"] for r in m.list_disruptions()] == ["flight"]
+    monkeypatch.setenv("HOME_TZ", "UTC")
+    assert m.list_disruptions() == []
+
+
 def test_workout_context_buckets_disruptions_and_ignores_them_as_events():
     from app.mcp_server import add_disruption, get_workout_context
     d = "2026-12-15"

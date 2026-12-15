@@ -1186,6 +1186,15 @@ def _validate_disruption(start_date, end_date, kind, impact) -> Optional[str]:
     return None
 
 
+def _home_today() -> str:
+    """Today's date in HOME_TZ: disruption dates are local, and the server runs in UTC."""
+    try:
+        tz = ZoneInfo(os.getenv("HOME_TZ", "UTC"))
+    except (ZoneInfoNotFoundError, TypeError):
+        tz = ZoneInfo("UTC")
+    return datetime.now(tz).date().isoformat()
+
+
 def _disruption_row(r) -> dict:
     return {"id": r[0], "start_date": r[1], "end_date": r[2], "kind": r[3],
             "impact": r[4], "description": r[5]}
@@ -1220,13 +1229,21 @@ def add_disruption(
     err = _validate_disruption(start_date, end_date, kind, impact)
     if err:
         return err
+    span = start_date if end_date == start_date else f"{start_date} → {end_date or 'open'}"
     with db() as conn:
+        # A client that retries after a transport error would otherwise add a twin.
+        dup = conn.execute(
+            "SELECT id FROM training_disruptions WHERE start_date=? AND end_date IS ? "
+            "AND kind=? AND impact=? AND description=?",
+            (start_date, end_date, kind, impact, description),
+        ).fetchone()
+        if dup:
+            return f"Disruption #{dup[0]} already exists ({kind}, {impact}) {span}: {description}"
         cur = conn.execute(
             "INSERT INTO training_disruptions(start_date, end_date, kind, impact, description, created_at) "
             "VALUES (?,?,?,?,?,?)",
             (start_date, end_date, kind, impact, description, utc_now()),
         )
-    span = start_date if end_date == start_date else f"{start_date} → {end_date or 'open'}"
     return f"Added disruption #{cur.lastrowid} ({kind}, {impact}) {span}: {description}"
 
 
@@ -1241,7 +1258,7 @@ def list_disruptions(include_past: bool = False) -> list:
                 f"SELECT {_DISRUPTION_COLS} FROM training_disruptions ORDER BY start_date, id"
             ).fetchall()
         else:
-            today = _date_or_today(None)
+            today = _home_today()
             rows = conn.execute(
                 f"SELECT {_DISRUPTION_COLS} FROM training_disruptions "
                 "WHERE end_date IS NULL OR end_date >= ? ORDER BY start_date, id",
@@ -1260,7 +1277,9 @@ def amend_disruption(
     description: Optional[str] = None,
 ) -> str:
     """Change fields of a disruption; omitted fields keep their value.
-    end_date='open' makes it open-ended; set an end_date to close an ongoing one."""
+    end_date='open' makes it open-ended; set an end_date to close an ongoing one.
+    Moving start_date without an end_date shifts a dated end by the same number of
+    days, so a rescheduled flight or trip keeps its length."""
     with db() as conn:
         row = conn.execute(
             f"SELECT {_DISRUPTION_COLS} FROM training_disruptions WHERE id=?",
@@ -1269,6 +1288,12 @@ def amend_disruption(
         if not row:
             return f"Error: no disruption with id {disruption_id}"
         cur_ = _disruption_row(row)
+        if start_date is not None and end_date is None and cur_["end_date"] is not None:
+            try:
+                shift = date_cls.fromisoformat(start_date) - date_cls.fromisoformat(cur_["start_date"])
+                end_date = (date_cls.fromisoformat(cur_["end_date"]) + shift).isoformat()
+            except ValueError:
+                pass  # bad start_date: reported by validation below
         new = {
             "start_date": start_date if start_date is not None else cur_["start_date"],
             "end_date": (None if end_date == "open" else end_date) if end_date is not None
@@ -1868,7 +1893,7 @@ planning, and recommendations. The server never fetches weather or sends message
    - `disruptions`: travel, illness, injury or busy periods logged with `add_disruption`,
      split into `active` (covers today, `day_of` = 1 on its first day), `upcoming`
      (starts within 14 days, `days_until`) and `recent` (ended within 3 days,
-     `days_since_end`). `impact`: `no_training` | `reduced` (short/easy only) |
+     `days_since_end`). `end_date: null` = ongoing (open-ended), not missing. `impact`: `no_training` | `reduced` (short/easy only) |
      `schedule_only` (timing/location changes, training itself is fine) — see rule 3
    - `training_monotony_strain`: Foster's monotony (mean/SD of trailing-7-day daily
      load) and strain (sum × monotony). `band: "elevated"` means load has been spread
